@@ -130,6 +130,7 @@ pub(crate) fn answer(studio: &mut Studio, h: &Helper, w: Words) {
         studio.video.edit.music.clear();
     }
     if target == HelperFor::Generate
+        && !studio.pics.form.sketch.active()
         && let Some(r) = &w.ratio
     {
         if let Some(i) = generate::SHAPES.iter().position(|(l, _, _)| l == r) {
@@ -168,7 +169,17 @@ fn job(task: WordsTask, text: String, pictures: Vec<PathBuf>) -> WordsJob {
 /// What the helper's main link sends for `target`: the words, and the pictures or the song they are about.
 fn improve_inputs(studio: &mut Studio, target: HelperFor) -> Option<WordsJob> {
     match target {
-        HelperFor::Generate => Some(job(WordsTask::Improve, studio.pics.form.prompt.trim().to_string(), vec![])),
+        HelperFor::Generate => {
+            let f = &studio.pics.form;
+            let pictures = if f.sketch.active() {
+                let (w, h) = f.size();
+                let work = studio.runner.library().words_work();
+                f.sketch.export(&work, w, h).ok().into_iter().collect()
+            } else {
+                vec![]
+            };
+            Some(job(WordsTask::Improve, f.prompt.trim().to_string(), pictures))
+        }
         HelperFor::Edit => {
             let e = &studio.pics.edit;
             let src = e.source.clone()?;

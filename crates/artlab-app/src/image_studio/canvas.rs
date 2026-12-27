@@ -20,6 +20,10 @@ const STRIP: f32 = 96.0;
 pub(super) fn show(ui: &mut egui::Ui, studio: &mut Studio, viewer: &mut ViewerState, ctx: &egui::Context, rect: egui::Rect) {
     let area = rect.shrink2(vec2(20.0, 16.0));
     let Some((a, pic)) = shown(studio) else {
+        if studio.pics.tool == PicTool::Generate && studio.pics.form.sketch.on {
+            super::sketch::stage(ui, studio, ctx, None, None, None, area);
+            return;
+        }
         crate::ws::image::hint(ui, rect, "Describe a picture on the left and press Generate. Your pictures collect in the Gallery.");
         return;
     };
@@ -43,6 +47,9 @@ pub(super) fn show(ui: &mut egui::Ui, studio: &mut Studio, viewer: &mut ViewerSt
         PicTool::Extend => super::extend::stage(ui, studio, ctx, &a, pic.as_ref(), task.as_ref(), stage),
         PicTool::Extract => super::extract::stage(ui, studio, ctx, &a, pic.as_ref(), task.as_ref(), stage),
         PicTool::Finish => super::finish::stage(ui, studio, ctx, &a, pic.as_ref(), task.as_ref(), stage),
+        PicTool::Generate if studio.pics.form.sketch.on => {
+            super::sketch::stage(ui, studio, ctx, Some(&a), pic.as_ref(), task.as_ref(), stage)
+        }
         PicTool::Generate => picture(ui, studio, ctx, &a, pic.as_ref(), task.as_ref(), stage),
     }
     let strip = egui::Rect::from_min_max(egui::pos2(area.min.x, area.max.y - STRIP), area.max);
@@ -122,6 +129,9 @@ pub(super) fn summary(s: &serde_json::Value) -> String {
         parts.push(c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default());
     } else if let Some(m) = s["picture_model"].as_str() {
         parts.push(m.to_string());
+    }
+    if s["sketch_follow"].as_str().is_some() {
+        parts.push("sketch".into());
     }
     if let (Some(w), Some(h)) = (s["width"].as_u64(), s["height"].as_u64()) {
         parts.push(format!("{w}×{h}"));

@@ -267,6 +267,12 @@ pub enum Command {
         /// Add the pictures to this picture asset instead of making a new one.
         #[arg(long)]
         into: Option<String>,
+        /// Generate: a sketch that guides the picture's layout and shapes (a file, or an asset: its current picture).
+        #[arg(long)]
+        sketch: Option<String>,
+        /// Generate, with --sketch: how closely to follow the sketch (default: balanced).
+        #[arg(long, value_enum, default_value_t = SketchFollowArg::Balanced)]
+        sketch_follow: SketchFollowArg,
         /// Edit, inpaint, extend: the picture to work on (a file, or an asset: its current picture).
         #[arg(long)]
         source: Option<String>,
@@ -1250,6 +1256,23 @@ pub enum TransparentArg {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
+pub enum SketchFollowArg {
+    Close,
+    Balanced,
+    Loose,
+}
+
+impl From<SketchFollowArg> for artlab_pipeline::SketchFollow {
+    fn from(f: SketchFollowArg) -> Self {
+        match f {
+            SketchFollowArg::Close => Self::Close,
+            SketchFollowArg::Balanced => Self::Balanced,
+            SketchFollowArg::Loose => Self::Loose,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
 pub enum KindArg {
     Prop,
     Character,
@@ -1943,6 +1966,8 @@ fn run_command(cmd: Command, hidden: bool, runner: &Runner, rx: &mpsc::Receiver<
             tool,
             prompt,
             into,
+            sketch,
+            sketch_follow,
             source,
             marks,
             mask,
@@ -2114,6 +2139,8 @@ fn run_command(cmd: Command, hidden: bool, runner: &Runner, rx: &mpsc::Receiver<
                     Some(TransparentArg::Cutout) => Transparency::CutOut,
                     Some(TransparentArg::Qwen) => Transparency::Qwen,
                 },
+                sketch: sketch.as_deref().map(picture).transpose()?,
+                sketch_follow: sketch_follow.into(),
                 source: source.as_deref().map(picture).transpose()?,
                 marks: marks.map(std::path::absolute).transpose()?,
                 mask: mask.map(std::path::absolute).transpose()?,

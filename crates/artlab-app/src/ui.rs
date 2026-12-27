@@ -571,6 +571,7 @@ pub(crate) fn pick_file(studio: &mut Studio, purpose: FilePurpose) {
             FilePurpose::CreatePicture
             | FilePurpose::OwnView(..)
             | FilePurpose::EditPicture
+            | FilePurpose::LoadSketch
             | FilePurpose::ComposePicture
             | FilePurpose::DescribePicture
             | FilePurpose::RecordCover(_) => pictures().pick_file().into_iter().collect(),
@@ -682,6 +683,7 @@ fn poll_file_pick(studio: &mut Studio, viewer: &mut ViewerState) {
             if matches!(
                 purpose,
                 FilePurpose::LoadMask
+                    | FilePurpose::LoadSketch
                     | FilePurpose::ComposePicture
                     | FilePurpose::ImportPictures
                     | FilePurpose::DescribePicture
@@ -702,6 +704,7 @@ fn poll_file_pick(studio: &mut Studio, viewer: &mut ViewerState) {
                     Err(e) => studio.toast(format!("Couldn't save {}: {e}", path.display()), true),
                 },
                 FilePurpose::LoadMask
+                | FilePurpose::LoadSketch
                 | FilePurpose::ComposePicture
                 | FilePurpose::ImportPictures
                 | FilePurpose::DescribePicture

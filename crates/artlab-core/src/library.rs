@@ -293,6 +293,11 @@ impl Library {
         self.shared().join(".work").join("extract")
     }
 
+    /// Rendered sketches queued from Image › Generate before their version is written.
+    pub fn sketch_work(&self) -> PathBuf {
+        self.shared().join(".work").join("sketch")
+    }
+
     fn discard(&self, path: &Path) -> Result<PathBuf> {
         // Hidden assets never go to the desktop trash, which isn't encrypted.
         if let Some(v) = self.open_vault().filter(|v| path.starts_with(v.path())) {

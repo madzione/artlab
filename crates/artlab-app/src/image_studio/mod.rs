@@ -13,6 +13,7 @@ mod gallery;
 pub(crate) mod generate;
 mod helper;
 mod inpaint;
+pub(crate) mod sketch;
 
 use artlab_core::settings::SetModel;
 use std::path::PathBuf;
@@ -105,7 +106,7 @@ impl PicTool {
 
     pub fn hint(self) -> &'static str {
         match self {
-            Self::Generate => "Pictures from a description",
+            Self::Generate => "Pictures from a description or a sketch",
             Self::Edit => "Change a picture by a sentence, with marks drawn on it",
             Self::Inpaint => "Redraw only a painted area",
             Self::Compose => "Up to 10 pictures into one",
@@ -656,6 +657,11 @@ pub(crate) fn files_picked(studio: &mut Studio, purpose: &crate::state::FilePurp
         FilePurpose::LoadMask => {
             if let Some(p) = files.first() {
                 inpaint::load_mask(studio, p);
+            }
+        }
+        FilePurpose::LoadSketch => {
+            if let Some(p) = files.first() {
+                sketch::load_file(studio, p.clone());
             }
         }
         FilePurpose::ComposePicture => {
