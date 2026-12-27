@@ -270,6 +270,10 @@ impl Library {
         self.vault.as_ref().is_some_and(|v| v.has(id))
     }
 
+    pub(crate) fn vault_ref(&self) -> Option<&Vault> {
+        self.vault.as_deref()
+    }
+
     /// Where work and logs that belong to no asset go: the library, or the encrypted folder for hidden work.
     fn shared(&self) -> &Path {
         match self.open_vault() {

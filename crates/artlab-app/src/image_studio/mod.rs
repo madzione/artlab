@@ -29,6 +29,7 @@ use crate::state::{Mode, Studio};
 use crate::theme::{self, ACCENT, BG, LINE, PANEL, TEXT, TEXT2, TEXT3, icon};
 use crate::viewer::ViewerState;
 
+pub(crate) use canvas::summary;
 pub(crate) use gallery::versions;
 pub(crate) use helper::{
     answer as helper_answer, describe_song, describe_video, helper_ready, row as helper_row, start as ask_helper, wording_menu,

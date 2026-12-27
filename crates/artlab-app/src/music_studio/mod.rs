@@ -397,6 +397,7 @@ pub(crate) fn version_menu(studio: &mut Studio, a: &Asset, i: usize, path: &std:
             crate::ui::open_path(path);
             ui.close();
         }
+        crate::merge_split::version_menu_items(ui, studio, a, i, busy);
         let hint = if busy { "Busy: wait for its run to finish (or cancel it)" } else { "Restore it from the desktop trash" };
         if ui.add_enabled(!busy, egui::Button::new(format!("{}  Move v{n} to the trash…", icon::TRASH))).on_hover_text(hint).clicked() {
             delete = true;

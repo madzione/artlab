@@ -60,6 +60,7 @@ pub fn ui(
         crate::video_studio::show(&mut root, studio, viewer, &ctx);
         crate::setup::window(&ctx, studio);
         delete_window(&ctx, studio, viewer);
+        crate::merge_split::window(&ctx, studio);
         crate::vault::window(&ctx, studio);
         toasts(&ctx, studio);
         return Ok(());
@@ -70,6 +71,7 @@ pub fn ui(
         crate::music_studio::save_window(&ctx, studio);
         crate::setup::window(&ctx, studio);
         delete_window(&ctx, studio, viewer);
+        crate::merge_split::window(&ctx, studio);
         crate::vault::window(&ctx, studio);
         toasts(&ctx, studio);
         return Ok(());
@@ -79,6 +81,7 @@ pub fn ui(
         crate::image_studio::show(&mut root, studio, viewer, &ctx);
         crate::setup::window(&ctx, studio);
         delete_window(&ctx, studio, viewer);
+        crate::merge_split::window(&ctx, studio);
         crate::vault::window(&ctx, studio);
         toasts(&ctx, studio);
         return Ok(());
@@ -117,6 +120,7 @@ pub fn ui(
     }
     crate::setup::window(&ctx, studio);
     delete_window(&ctx, studio, viewer);
+    crate::merge_split::window(&ctx, studio);
     crate::vault::window(&ctx, studio);
     toasts(&ctx, studio);
     Ok(())

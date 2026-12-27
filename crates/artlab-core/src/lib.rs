@@ -5,6 +5,7 @@
 pub mod gameready;
 pub mod hash;
 pub mod library;
+pub mod merge_split;
 pub mod model_sets;
 pub mod moves;
 pub mod plan;

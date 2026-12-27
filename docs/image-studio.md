@@ -16,7 +16,8 @@ studios; **Make 3D** sends any picture to the 3D studio.
 ## Working with it
 
 - **Versions.** Every result is a new version of the same picture; nothing is overwritten. A version picked in the strip becomes the one the tool works on, and
-  the marks or masks stay when the size is the same.
+  the marks or masks stay when the size is the same. Versions can be split into pictures of their own or moved between pictures, and separate pictures merged into
+  one ([studio-ui.md](studio-ui.md#merging-and-splitting)).
 - **A 3D asset's own picture is never changed** here. The first edit of one makes a new picture. Its own picture is changed in 3D › Picture.
 - **Leave out** is a field of its own. At guidance 1 and with Fast, the model has no negative pass, so the field is switched off.
 - **LoRAs** from the model folder can be switched on in Generate, Edit, Inpaint and Compose, each with a strength.

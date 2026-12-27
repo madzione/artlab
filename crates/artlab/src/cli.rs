@@ -663,6 +663,33 @@ pub enum Command {
     },
     /// List assets, newest first (hidden ones only with --hidden).
     List,
+    /// Merge one or more pictures, songs or videos into one target asset (same kind). All versions move into TARGET,
+    /// boards combine, Music records are updated, and the merged source folders are removed.
+    Merge {
+        /// The asset that keeps its name and receives all versions.
+        target: String,
+        /// One or more assets of the same kind to merge into TARGET.
+        #[arg(required = true)]
+        sources: Vec<String>,
+    },
+    /// Split versions out of a picture, song or video into a new asset of its own (or move them into `--into`).
+    /// Pass version numbers as shown (e.g. `2 3` for v2 and v3), or `--all` to make every version its own asset.
+    Split {
+        /// The asset to split versions out of.
+        asset: String,
+        /// Version numbers to split out (as shown, e.g. 2 for v2). Leave empty with `--all`.
+        #[arg(conflicts_with = "all")]
+        versions: Vec<usize>,
+        /// Make every version its own separate asset (keeps the current version in ASSET).
+        #[arg(long)]
+        all: bool,
+        /// Name of the newly created asset (default: "<name> vN").
+        #[arg(long, conflicts_with_all = ["all", "into"])]
+        name: Option<String>,
+        /// Move the chosen versions into an existing asset of the same kind instead of creating a new one.
+        #[arg(long, conflicts_with = "all")]
+        into: Option<String>,
+    },
     /// Hide assets: they leave the Gallery, the pickers and `list` until hidden ones are asked for. Their files stay
     /// in the library folder, encrypted if a password is set (`artlab encrypt on`).
     Hide {
@@ -2252,6 +2279,80 @@ fn run_command(cmd: Command, hidden: bool, runner: &Runner, rx: &mpsc::Receiver<
                 println!("{:<48} {:<12} {}{mark}", a.id, a.status_line(), a.name);
             }
         }
+        Command::Merge { target, sources } => {
+            let lib = runner.library();
+            let res = lib.merge_assets(&target, &sources)?;
+            let step = artlab_core::merge_split::media_step(res.target.want);
+            let total = step.and_then(|s| res.target.step(s)).map_or(0, |r| r.versions.len());
+            println!(
+                "merged {} asset{} ({} version{}) into {} ({}; {} version{} total)",
+                res.merged_assets,
+                if res.merged_assets == 1 { "" } else { "s" },
+                res.moved_versions,
+                if res.moved_versions == 1 { "" } else { "s" },
+                res.target.id,
+                res.target.name,
+                total,
+                if total == 1 { "" } else { "s" }
+            );
+            if res.updated_records > 0 {
+                println!("updated {} record{}", res.updated_records, if res.updated_records == 1 { "" } else { "s" });
+            }
+        }
+        Command::Split { asset, versions, all, name, into } => {
+            let lib = runner.library();
+            if all {
+                let res = lib.split_all_versions(&asset)?;
+                println!(
+                    "split {} into {} separate assets (kept {} in {})",
+                    res.source.name,
+                    res.created.len() + 1,
+                    res.source
+                        .step(artlab_core::merge_split::media_step(res.source.want).unwrap())
+                        .and_then(|r| r.current_number())
+                        .map_or_else(|| "1 version".into(), |n| format!("v{n}")),
+                    res.source.id,
+                );
+                for c in &res.created {
+                    println!("  {:<48} {}", c.id, c.name);
+                }
+            } else {
+                ensure!(!versions.is_empty(), "Give at least one version number to split (e.g. `artlab split <asset> 2`), or pass --all.");
+                let a = lib.load(&asset)?;
+                let step = artlab_core::merge_split::media_step(a.want)
+                    .with_context(|| format!("Only pictures, music and videos can be split (\"{}\" is a {}).", a.name, a.want.label()))?;
+                let rec = a.step(step).with_context(|| format!("\"{}\" has no versions.", a.name))?;
+                let mut indices = Vec::with_capacity(versions.len());
+                for &n in &versions {
+                    let idx = (0..rec.versions.len())
+                        .find(|&i| rec.number(i) == n)
+                        .with_context(|| format!("\"{}\" has no version v{n}.", a.name))?;
+                    indices.push(idx);
+                }
+                if let Some(target) = into {
+                    let res = lib.move_versions(&asset, &target, &indices)?;
+                    println!(
+                        "moved {} version{} into {} ({}){}",
+                        res.moved_versions,
+                        if res.moved_versions == 1 { "" } else { "s" },
+                        res.target.id,
+                        res.target.name,
+                        if res.source_removed { " (source merged)" } else { "" }
+                    );
+                } else {
+                    let res = lib.split_versions(&asset, &indices, name.as_deref())?;
+                    for c in &res.created {
+                        println!(
+                            "split {} version{} into {} ({})",
+                            res.moved_versions,
+                            if res.moved_versions == 1 { "" } else { "s" },
+                            c.id,
+                            c.name
+                        );
+                    }
+                }
+            }
+        }
         Command::Encrypt { cmd } => encrypt(runner, cmd)?,
         Command::Hide { assets } => set_hidden(runner, &assets, true)?,
         Command::Unhide { assets } => set_hidden(runner, &assets, false)?,
@@ -3187,6 +3288,16 @@ mod tests {
         assert!(Args::try_parse_from(["artlab", "run", "a1", "picture", "--upscale", "3"]).is_err());
         assert!(Args::try_parse_from(["artlab", "run", "a1", "picture", "--upscale", "2"]).is_ok());
         assert!(Args::try_parse_from(["artlab", "run", "a1", "picture", "--upscale", "4"]).is_ok());
+
+        // Merge and split argument validation.
+        assert!(Args::try_parse_from(["artlab", "merge", "target"]).is_err());
+        assert!(Args::try_parse_from(["artlab", "merge", "target", "src1", "src2"]).is_ok());
+        assert!(Args::try_parse_from(["artlab", "split", "a1", "2", "3", "--name", "Favs"]).is_ok());
+        assert!(Args::try_parse_from(["artlab", "split", "a1", "--all"]).is_ok());
+        assert!(Args::try_parse_from(["artlab", "split", "a1", "2", "--into", "other"]).is_ok());
+        assert!(Args::try_parse_from(["artlab", "split", "a1", "2", "--all"]).is_err());
+        assert!(Args::try_parse_from(["artlab", "split", "a1", "--all", "--name", "x"]).is_err());
+        assert!(Args::try_parse_from(["artlab", "split", "a1", "2", "--into", "b", "--name", "x"]).is_err());
     }
 
     #[test]
