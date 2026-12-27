@@ -1,0 +1,30 @@
+[package]
+name = "artlab-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+bevy = { workspace = true, features = ["3d", "bevy_gltf", "jpeg", "webp", "x11", "wayland"] }
+bevy_egui = { workspace = true, features = ["render", "default_fonts"] }
+egui-phosphor = { workspace = true }
+skrifa = { workspace = true }
+bevy_panorbit_camera = { workspace = true, features = ["bevy_egui"] }
+image = { workspace = true }
+rfd = { workspace = true }
+tracing = { workspace = true }
+artlab-core = { workspace = true }
+artlab-engines = { workspace = true }
+artlab-geo = { workspace = true }
+serde_json = { workspace = true }
+artlab-pipeline = { workspace = true }
+# Playing music in the Music studio (docs/music-studio.md): output only, no decoders (artlab reads its own WAVs).
+rodio = { version = "0.22", default-features = false, features = ["playback"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Whether the desktop is dark or light (docs/studio-ui.md#look): winit doesn't say on Linux.
+zbus = { version = "6", default-features = false, features = ["default-rt", "proxy"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }

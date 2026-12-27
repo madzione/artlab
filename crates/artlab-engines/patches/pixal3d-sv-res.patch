@@ -1,0 +1,18 @@
+diff --git a/src/trellis_args.cpp b/src/trellis_args.cpp
+index 3dbf904..41dc365 100644
+--- a/src/trellis_args.cpp
++++ b/src/trellis_args.cpp
+@@ -256,9 +256,10 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
+             fprintf(stderr, "[trellis] --fov must satisfy 0 < fov < pi radians\n");
+             return false;
+         }
+-        // D10: SV のリリース対応解像度は 1024 のみ。1536 は API/UI/CLI とも受けない。
+-        if (!p.cascade || p.hr_res != 1024) {
+-            fprintf(stderr, "[trellis] --sv-image supports --res 1024 only in this release\n");
++        // artlab: single view runs the same cascade as --views (trellis_run_sv -> trellis_run_mv),
++        // so it takes the same resolutions: 1024 or more (upstream Pixal3D defaults to 1536).
++        if (!p.cascade || p.hr_res < 1024) {
++            fprintf(stderr, "[trellis] --sv-image needs --res 1024 or more (the cascade)\n");
+             return false;
+         }
+         // --views と同じく、位置引数は出力 GLB 1 つだけ。2 つあるなら 1 つ目は入力画像の

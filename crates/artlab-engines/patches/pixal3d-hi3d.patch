@@ -1,0 +1,101 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index ab3043c..b3b41bd 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -604,3 +604,8 @@ if(GGML_WEBGPU)
+   target_link_libraries(trellis-webgpu-ops PRIVATE ggml ggml-base ggml-cpu ggml-webgpu)
+   set_target_properties(trellis-webgpu-ops PROPERTIES BUILD_RPATH "${GGML_RPATH}")
+ endif()
++
++# artlab patch: the Hi3D engine (docs/model-and-refine.md#hi3d) lives in hi3d/ and builds on trellis_core.
++if(EXISTS ${CMAKE_SOURCE_DIR}/hi3d/CMakeLists.txt)
++  add_subdirectory(hi3d)
++endif()
+diff --git a/include/dit.h b/include/dit.h
+index 2731a50..ad3ce43 100644
+--- a/include/dit.h
++++ b/include/dit.h
+@@ -30,6 +30,10 @@ struct DiTParams {
+     // h = h + (global_out + proj_out). Set via dit_detect_proj_attn(), not by hand.
+     bool proj_attn = false;
+     int  d_proj    = 0;
++
++    // Hi3D (artlab patch): rotate q/k first, then the per-head RMS norm (TRELLIS.2 normalises first). The rotated
++    // values are in apply_rope's de-interleaved layout, so the gammas are de-interleaved the same way.
++    bool rope_before_qk_norm = false;
+ };
+ 
+ // Detect Pixal3D's ProjectAttention from checkpoint tensor names (no JSON parsing): keyed off
+@@ -58,4 +62,9 @@ ggml_tensor* build_dit_dense(ggml_context* gctx, const Model& m, const DiTParams
+ // out[p*half + i] = (p == 0 ? x[2i]*cos_i - x[2i+1]*sin_i : x[2i+1]*cos_i + x[2i]*sin_i).
+ ggml_tensor* dit_rope(ggml_context* gctx, ggml_tensor* x, ggml_tensor* cos, ggml_tensor* sin);
+ 
++// artlab patch (Hi3D): the block stack alone (no input/output layers, no timestep MLP). h: [d_model, L];
++// mod: [6*d_model] shared modulation; cond: [d_cond, Lc]; cos/sin: [1, head_dim/2, 1, L]. Returns [d_model, L].
++ggml_tensor* build_dit_torso(ggml_context* gctx, const Model& m, const DiTParams& p, ggml_tensor* h, ggml_tensor* mod,
++                             ggml_tensor* cond, ggml_tensor* cos, ggml_tensor* sin);
++
+ } // namespace trellis
+diff --git a/src/dit.cpp b/src/dit.cpp
+index ce8cca6..c76df3c 100644
+--- a/src/dit.cpp
++++ b/src/dit.cpp
+@@ -322,10 +322,22 @@ static T* self_attn(ggml_context* c, const Model& m, const std::string& pre, T*
+         return ggml_reshape_3d(c, ggml_cont(c, t), hd, nh, L);
+     };
+     T* q = pick(0); T* k = pick(1); T* v = pick(2);
+-    q = rms_gamma(c, q, gamma32(c, m, pre + ".q_rms_norm.gamma"), p.rms_eps);
+-    k = rms_gamma(c, k, gamma32(c, m, pre + ".k_rms_norm.gamma"), p.rms_eps);
+-    q = apply_rope(c, q, cos, sin);
+-    k = apply_rope(c, k, cos, sin);
++    if (p.rope_before_qk_norm) {
++        // gamma [hd, nh] -> the layout apply_rope returns: out[p*half + i] = in[2i + p]
++        auto deint = [&](T* g) {
++            const int64_t half = g->ne[0] / 2;
++            return ggml_cont(c, ggml_permute(c, ggml_reshape_3d(c, g, 2, half, g->ne[1]), 1, 0, 2, 3));
++        };
++        q = apply_rope(c, q, cos, sin);
++        k = apply_rope(c, k, cos, sin);
++        q = rms_gamma(c, q, ggml_reshape_2d(c, deint(gamma32(c, m, pre + ".q_rms_norm.gamma")), hd, nh), p.rms_eps);
++        k = rms_gamma(c, k, ggml_reshape_2d(c, deint(gamma32(c, m, pre + ".k_rms_norm.gamma")), hd, nh), p.rms_eps);
++    } else {
++        q = rms_gamma(c, q, gamma32(c, m, pre + ".q_rms_norm.gamma"), p.rms_eps);
++        k = rms_gamma(c, k, gamma32(c, m, pre + ".k_rms_norm.gamma"), p.rms_eps);
++        q = apply_rope(c, q, cos, sin);
++        k = apply_rope(c, k, cos, sin);
++    }
+     return lin(c, m, pre + ".to_out", sdpa(c, q, k, v, p.d_model, mask));
+ }
+ 
+@@ -342,8 +354,9 @@ static T* cross_attn(ggml_context* c, const Model& m, const std::string& pre, T*
+         return ggml_reshape_3d(c, ggml_cont(c, t), hd, nh, Lc);
+     };
+     T* k = pick(0); T* v = pick(1);
+-    q = rms_gamma(c, q, gamma32(c, m, pre + ".q_rms_norm.gamma"), p.rms_eps);
+-    k = rms_gamma(c, k, gamma32(c, m, pre + ".k_rms_norm.gamma"), p.rms_eps);
++    // Hi3D (artlab patch): its cross-attention has no QK norm, so the gammas are optional here.
++    if (m.has(pre + ".q_rms_norm.gamma")) q = rms_gamma(c, q, gamma32(c, m, pre + ".q_rms_norm.gamma"), p.rms_eps);
++    if (m.has(pre + ".k_rms_norm.gamma")) k = rms_gamma(c, k, gamma32(c, m, pre + ".k_rms_norm.gamma"), p.rms_eps);
+     return lin(c, m, pre + ".to_out", sdpa(c, q, k, v, p.d_model, mask));
+ }
+ 
+@@ -450,3 +463,19 @@ ggml_tensor* build_dit_dense(ggml_context* c, const Model& m, const DiTParams& p
+ }
+ 
+ } // namespace trellis
++
++// artlab patch (Hi3D, docs/model-and-refine.md#hi3d): the block stack alone, for models that wrap it in their own input/output
++// layers. `h` [d_model, L], `mod` [6*d_model] (the shared adaLN output), `cond` [d_cond, Lc], cos/sin as above.
++namespace trellis {
++ggml_tensor* build_dit_torso(ggml_context* c, const Model& m, const DiTParams& p, ggml_tensor* h, ggml_tensor* mod,
++                             ggml_tensor* cond, ggml_tensor* cos, ggml_tensor* sin) {
++    g_cast_f32 = p.cast_f32;
++    T* self_mask  = build_pad_mask(c, h->ne[1], h->ne[1]);
++    T* cross_mask = build_pad_mask(c, cond->ne[1], h->ne[1]);
++    for (int i = 0; i < p.n_blocks; ++i) {
++        h = block(c, m, i, h, mod, cond, cos, sin, p, nullptr, self_mask, cross_mask, nullptr);
++        ggml_set_name(h, ("after_block" + std::to_string(i)).c_str());
++    }
++    return h;
++}
++} // namespace trellis

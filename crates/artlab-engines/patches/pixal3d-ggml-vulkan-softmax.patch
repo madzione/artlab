@@ -1,0 +1,15 @@
+diff --git a/src/ggml-vulkan/ggml-vulkan.cpp b/src/ggml-vulkan/ggml-vulkan.cpp
+index 1b1150e7..90e6e11a 100644
+--- a/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -12273,7 +12273,9 @@ static void ggml_vk_soft_max(ggml_backend_vk_context * ctx, vk_context& subctx,
+         src2 != nullptr
+     };
+ 
+-    if (ncols <= 16384) {
++    // artlab: the three-pass "large" softmax (rows over 16384) gives garbage on RADV (docs/four-views.md#a-softmax-bug-on-long-inputs in artlab);
++    // the one-pass shader handles rows of any length, so always use it.
++    if (true || ncols <= 16384) {
+         ggml_vk_op_f32<vk_op_soft_max_push_constants>(ctx, subctx, src0, src1, src2, nullptr, dst, GGML_OP_SOFT_MAX, std::move(pc));
+     } else {
+ 

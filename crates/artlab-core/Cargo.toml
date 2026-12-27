@@ -1,0 +1,23 @@
+[package]
+name = "artlab-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+directories = { workspace = true }
+chrono = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+uuid = { workspace = true }
+hound = "3.5"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The encrypted folder for hidden assets (docs/hidden-assets.md#encryption): a signal to its program, and one for when artlab ends.
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = { workspace = true }

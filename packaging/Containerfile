@@ -1,0 +1,65 @@
+# The build environment of a portable artlab (docs/engines-and-packaging.md): Debian 12, so everything built here runs on glibc 2.36 and
+# newer (Ubuntu 24.04, Fedora 38+, SteamOS 3 …), with the newer tools the engines need, each at a pinned commit.
+# packaging/build.sh builds and uses this image; nothing of it is shipped except the libraries the engines link.
+FROM docker.io/library/debian:12-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential ca-certificates cmake curl git nasm ninja-build patchelf pkg-config python3 zstd \
+        libvulkan-dev \
+        libboost-dev libgmp-dev libmpfr-dev libtbb-dev \
+        qtbase5-dev libqt5opengl5-dev libqt5svg5-dev \
+        libdav1d-dev libopus-dev libvpx-dev libx264-dev zlib1g-dev \
+        clang lld libasound2-dev libudev-dev libwayland-dev libx11-dev libxkbcommon-dev libxkbcommon-x11-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# fetch REPO COMMIT DIR: one commit, by its hash.
+RUN printf '#!/bin/sh\nset -e\ngit init -q "$3"\ngit -C "$3" fetch -q --depth 1 "$1" "$2"\ngit -C "$3" checkout -q FETCH_HEAD\n' \
+        > /usr/local/bin/fetch && chmod +x /usr/local/bin/fetch
+
+# Vulkan and SPIR-V headers 1.4.370 (header-only): Debian's are too old for ggml-vulkan. The programs still load whatever
+# libvulkan.so.1 the user has.
+RUN fetch https://github.com/KhronosGroup/Vulkan-Headers.git ca4ece43971296ea761ab4d80425b2bdc142db71 /tmp/vh \
+    && cmake -S /tmp/vh -B /tmp/vh/b -G Ninja && cmake --install /tmp/vh/b \
+    && fetch https://github.com/KhronosGroup/SPIRV-Headers.git fb1379425b16e58dcbdda7be0f8604a7f5cdce78 /tmp/sh \
+    && cmake -S /tmp/sh -B /tmp/sh/b -G Ninja && cmake --install /tmp/sh/b \
+    && rm -rf /tmp/vh /tmp/sh
+
+# glslc (shaderc v2026.5). ggml's CMake asks glslc which GPU features it knows (cooperative matrix, integer dot product,
+# bfloat16) and leaves out the shaders for the others: with Debian's 2023 glslc the engines would be slower.
+RUN fetch https://github.com/google/shaderc.git a990be083b48bd2357fe0c2db553ca92ac125494 /tmp/shaderc \
+    && cd /tmp/shaderc && python3 utils/git-sync-deps \
+    && cmake -S . -B b -G Ninja -DCMAKE_BUILD_TYPE=Release -DSHADERC_SKIP_TESTS=ON -DSHADERC_SKIP_EXAMPLES=ON \
+    && cmake --build b --target glslc_exe && install -m755 b/glslc/glslc /usr/local/bin/glslc \
+    && cd / && rm -rf /tmp/shaderc && glslc --version
+
+# For wtivo-cli: OpenVDB 13.0.0 (static, no Blosc or delayed loading: nothing else to ship; no precompiled templates,
+# which take most of its build) and CGAL 6.2.1 (headers).
+RUN fetch https://github.com/AcademySoftwareFoundation/openvdb.git 7c03e1f084873cd1b3422c7ff7aec6ee681b3b38 /tmp/vdb \
+    && cmake -S /tmp/vdb -B /tmp/vdb/b -G Ninja -DCMAKE_BUILD_TYPE=Release -DOPENVDB_CORE_SHARED=OFF -DOPENVDB_CORE_STATIC=ON \
+        -DOPENVDB_BUILD_BINARIES=OFF -DUSE_BLOSC=OFF -DUSE_ZLIB=OFF -DOPENVDB_USE_DELAYED_LOADING=OFF -DUSE_EXPLICIT_INSTANTIATION=OFF \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+    && cmake --build /tmp/vdb/b && cmake --install /tmp/vdb/b \
+    && install -Dm644 /tmp/vdb/LICENSE /usr/local/share/doc/openvdb/LICENSE \
+    && fetch https://github.com/CGAL/cgal.git 2e3640e7bfc3f77acec333ea64a0037760d2c957 /tmp/cgal \
+    && cmake -S /tmp/cgal -B /tmp/cgal/b -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF && cmake --install /tmp/cgal/b \
+    && install -dm755 /usr/local/share/doc/cgal && find /tmp/cgal -maxdepth 2 -type f \( -name 'LICENSE*' -o -path '/tmp/cgal/LICENSES/*' \) -exec install -m644 {} /usr/local/share/doc/cgal/ \; \
+    && rm -rf /tmp/vdb /tmp/cgal
+
+ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:/usr/local/bin:/usr/bin:/bin
+RUN curl -fsSL https://static.rust-lang.org/rustup/archive/1.28.2/x86_64-unknown-linux-gnu/rustup-init -o /tmp/rustup-init \
+    && curl -fsSL https://static.rust-lang.org/rustup/archive/1.28.2/x86_64-unknown-linux-gnu/rustup-init.sha256 -o /tmp/rustup-init.sha256 \
+    && (cd /tmp && echo "$(cut -d' ' -f1 rustup-init.sha256)  rustup-init" | sha256sum -c -) \
+    && chmod +x /tmp/rustup-init && /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain 1.98.0 \
+    && chmod -R a+rwX /opt/cargo && rm -f /tmp/rustup-init* && cargo --version
+
+# nlohmann-json: skin-tokens.cpp's JSON reader (header-only). ccache: several engines compile the same ggml, so all but
+# the first take it from the cache (packaging/build.sh keeps it in target/portable/ccache).
+RUN apt-get update && apt-get install -y --no-install-recommends ccache nlohmann-json3-dev && rm -rf /var/lib/apt/lists/*
+ENV CCACHE_DIR=/build/ccache CCACHE_BASEDIR=/build/work CCACHE_NOHASHDIR=1 CCACHE_MAXSIZE=5G \
+    CMAKE_C_COMPILER_LAUNCHER=ccache CMAKE_CXX_COMPILER_LAUNCHER=ccache
+
+# gocryptfs is written in Go, and needs a newer one than Debian 12's. Modules are fetched at the hashes in its go.sum.
+RUN curl -fsSL https://go.dev/dl/go1.26.12.linux-amd64.tar.gz -o /tmp/go.tar.gz \
+    && echo "625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f  /tmp/go.tar.gz" | sha256sum -c - \
+    && tar -C /usr/local -xzf /tmp/go.tar.gz && rm /tmp/go.tar.gz && /usr/local/go/bin/go version
+ENV PATH=/opt/cargo/bin:/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin GOPATH=/build/go GOCACHE=/build/go/cache GOFLAGS=-modcacherw

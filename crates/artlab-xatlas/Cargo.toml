@@ -1,0 +1,11 @@
+[package]
+name = "artlab-xatlas"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Safe wrapper over xatlas (MIT, Jonathan Young) for UV unwrapping"
+
+[dependencies]
+
+[build-dependencies]
+cc = "1"

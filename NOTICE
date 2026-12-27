@@ -1,0 +1,21 @@
+artlab
+Copyright 2026 the artlab authors. Licensed under the Apache License, Version 2.0.
+
+The preset moves (assets/motions) were made for artlab with NVIDIA Kimodo (NVIDIA Open Model License;
+NVIDIA claims no ownership of outputs).
+
+The engines artlab runs are programs of their own, built from the commits and patches in
+crates/artlab-engines/. A release holds them in engines/, each with its licence texts in licences/;
+engines/SOURCES.md names every source. Two are GPL as built: wtivo-cli (GPL-3.0-or-later, through CGAL)
+and FFmpeg (GPL-2.0-or-later, through x264). AutoRemesher runs on Qt 5 (LGPL-3.0), shipped as
+separate shared libraries.
+
+Refine detail can run Hi3D v1.0 (https://github.com/hi3d-official/Hi3Dv1.0), whose
+weights `artlab install hi3d` downloads onto the user's machine; they are never redistributed with artlab. The
+program hi3d-cli is artlab's C++ port of Hi3D's code (a modified version) and comes with artlab, under the
+agreement in engines/hi3d-*/licences/, whose Acceptable Use Policy (Schedule 1) applies to everyone who uses it.
+Powered by Hi3D 1.0 (http://hi3d.ai/).
+  Hi3D is licensed under the Hi3D Open License Agreement Version 1.0. Copyright © 2026 OCEANO HK HOLDING
+  LIMITED. All rights not expressly granted are reserved. The Hi3D trademarks are owned by OCEANO HK HOLDING
+  LIMITED or its applicable affiliate(s).
+Its image encoders: DINOv2-large (Meta, Apache-2.0) and CLIP ViT-L/14 (OpenAI, MIT).

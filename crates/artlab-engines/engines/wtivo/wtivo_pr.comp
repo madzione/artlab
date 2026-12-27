@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: Apache-2.0
+// Push-relabel max-flow for the tetrahedra graph (≤ 4 arcs per node + one net terminal capacity), on Vulkan: WTiVo's
+// CUDA solver (native/gpupr/gpu_push_relabel_fast.cu @ 7a0ac7c, Apache-2.0) as one compute shader with a mode
+// switch. Same kernels: preflow, BFS global relabel from the sink, multi-step discharge, partition.
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_atomic_int64 : require
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Nbr { int nbr[]; };
+layout(std430, binding = 1) coherent buffer Res { uint res[]; };
+layout(std430, binding = 2) coherent buffer Term { int term[]; };
+layout(std430, binding = 3) coherent buffer Exc { int64_t excess[]; };
+layout(std430, binding = 4) coherent buffer Hgt { uint height[]; };
+layout(std430, binding = 5) coherent buffer Que { uint queue[]; };      // two queues of n: [0, n) and [n, 2n)
+layout(std430, binding = 6) coherent buffer Qd { uint queued[]; };      // also the partition at the end
+layout(std430, binding = 7) coherent buffer Ctr { uint count[2]; int error; uint pad; uint64_t flow; };
+
+layout(push_constant) uniform PC {
+    uint mode, n, cur, cur_count, source_h, inf_h, local_steps, pad;
+} pc;
+
+const uint SENT = 0xFFFFFFFFu;
+
+uint ld(uint i) { return atomicAdd(height[i], 0u); }
+
+void append(uint q, uint v) {
+    uint p = atomicAdd(count[q], 1u);
+    queue[q * pc.n + p] = v;
+}
+
+void enqueue_once(uint v, uint q) {
+    if (atomicCompSwap(queued[v], 0u, 1u) == 0u) append(q, v);
+}
+
+int reverse_slot(uint u, uint v) {
+    for (int k = 0; k < 4; ++k)
+        if (nbr[u * 4u + uint(k)] == int(v)) return k;
+    return -1;
+}
+
+// Take up to `want` from a residual, lock-free.
+uint reserve_residual(uint e, int64_t want) {
+    uint old = atomicAdd(res[e], 0u);
+    while (old != 0u && want > 0) {
+        uint take = uint(min(int64_t(old), want));
+        uint prev = atomicCompSwap(res[e], old, old - take);
+        if (prev == old) return take;
+        old = prev;
+    }
+    return 0u;
+}
+
+void discharge(uint v) {
+    atomicExchange(queued[v], 0u);
+    uint nq = 1u - pc.cur;
+    uint vb = v * 4u;
+    for (uint step = 0u; step < pc.local_steps; ++step) {
+        int64_t ex = atomicAdd(excess[v], int64_t(0));
+        if (ex <= 0) break;
+        uint hv = ld(v);
+        if (hv >= pc.source_h) break;
+        // v -> sink
+        int tv = term[v];
+        if (tv < 0 && hv == 1u) {
+            uint delta = uint(min(ex, int64_t(-tv)));
+            if (delta != 0u) {
+                term[v] = tv + int(delta);
+                atomicAdd(excess[v], -int64_t(delta));
+                atomicAdd(flow, uint64_t(delta));
+                ex -= int64_t(delta);
+            }
+        }
+        // push on admissible residual arcs
+        for (int k = 0; k < 4 && ex > 0; ++k) {
+            int uu = nbr[vb + uint(k)];
+            if (uu < 0) continue;
+            uint u = uint(uu);
+            if (hv != ld(u) + 1u) continue;
+            uint e = vb + uint(k);
+            uint delta = reserve_residual(e, ex);
+            if (delta == 0u) continue;
+            int rk = reverse_slot(u, v);
+            if (rk < 0) { atomicExchange(error, 4); atomicAdd(res[e], delta); continue; }
+            atomicAdd(res[u * 4u + uint(rk)], delta);
+            atomicAdd(excess[v], -int64_t(delta));
+            int64_t old_u = atomicAdd(excess[u], int64_t(delta));
+            ex -= int64_t(delta);
+            if (old_u == 0) enqueue_once(u, nq);
+        }
+        ex = atomicAdd(excess[v], int64_t(0));
+        if (ex <= 0) break;
+        // relabel over residual arcs
+        uint min_h = SENT;
+        tv = term[v];
+        if (tv < 0) min_h = 0u;
+        if (tv > 0) min_h = min(min_h, pc.source_h);
+        for (int k = 0; k < 4; ++k) {
+            int uu = nbr[vb + uint(k)];
+            if (uu < 0) continue;
+            if (atomicAdd(res[vb + uint(k)], 0u) == 0u) continue;
+            min_h = min(min_h, ld(uint(uu)));
+        }
+        if (min_h == SENT) { atomicExchange(error, 5); break; }
+        uint new_h = min_h + 1u;
+        if (new_h > hv) { atomicExchange(height[v], new_h); continue; }
+        break;
+    }
+    if (atomicAdd(excess[v], int64_t(0)) > 0 && ld(v) < pc.source_h) enqueue_once(v, nq);
+}
+
+void main() {
+    uint i = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 256u + gl_LocalInvocationID.x;
+    if (pc.mode == 0u) {            // preflow
+        if (i >= pc.n) return;
+        int t = term[i];
+        excess[i] = t > 0 ? int64_t(t) : int64_t(0);
+        height[i] = pc.inf_h;
+        queued[i] = 0u;
+    } else if (pc.mode == 1u) {     // global relabel: reset and seed the BFS at the sink's neighbours
+        if (i >= pc.n) return;
+        if (term[i] < 0) { height[i] = 1u; append(pc.cur, i); }
+        else height[i] = SENT;
+    } else if (pc.mode == 2u) {     // BFS step over the residual graph towards the sink
+        if (i >= pc.cur_count) return;
+        uint u = queue[pc.cur * pc.n + i];
+        uint hu = ld(u);
+        if (hu == SENT) return;
+        for (int ku = 0; ku < 4; ++ku) {
+            int vv = nbr[u * 4u + uint(ku)];
+            if (vv < 0) continue;
+            uint v = uint(vv);
+            if (ld(v) != SENT) continue;
+            int kv = reverse_slot(v, u);
+            if (kv < 0) { atomicExchange(error, 2); continue; }
+            if (atomicAdd(res[v * 4u + uint(kv)], 0u) == 0u) continue;
+            if (atomicCompSwap(height[v], SENT, hu + 1u) == SENT) append(1u - pc.cur, v);
+        }
+    } else if (pc.mode == 3u) {     // unreached → inf
+        if (i >= pc.n) return;
+        if (height[i] == SENT) height[i] = pc.inf_h;
+    } else if (pc.mode == 4u) {     // active list
+        if (i >= pc.n) return;
+        queued[i] = 0u;
+        if (excess[i] > 0 && height[i] < pc.source_h) { queued[i] = 1u; append(pc.cur, i); }
+    } else if (pc.mode == 5u) {     // discharge
+        if (i >= pc.cur_count) return;
+        discharge(queue[pc.cur * pc.n + i]);
+    } else if (pc.mode == 6u) {     // partition: 1 = reaches the sink (outside)
+        if (i >= pc.n) return;
+        queued[i] = height[i] < pc.inf_h ? 1u : 0u;
+    }
+}

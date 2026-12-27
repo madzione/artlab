@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- artlab app icon: lab flask with a cube, Ember. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="52 742 256 256">
+  <defs>
+    <linearGradient id="ember" x1="60" y1="750" x2="300" y2="990" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffb347"/>
+      <stop offset="1" stop-color="#ff5f2e"/>
+    </linearGradient>
+  </defs>
+  <path d="M116 750 L244 750 C274.928 750 300 775.072 300 806 L300 934 C300 964.928 274.928 990 244 990 L116 990 C85.072 990 60 964.928 60 934 L60 806 C60 775.072 85.072 750 116 750 Z" fill="url(#ember)"/>
+  <path d="M152 794 L208 794 M166 794 L166 846 L118 932 C114 941.333 116.667 946 126 946 L234 946 C243.333 946 246 941.333 242 932 L194 846 L194 794" fill="none" stroke="#ffffff" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+  <polygon points="180,870 206,885 180,900 154,885" fill="#ffffff"/>
+  <polygon points="154,885 180,900 180,926 154,911" fill="#ffe3cf"/>
+  <polygon points="180,900 206,885 206,911 180,926" fill="#ffc199"/>
+  <circle cx="180" cy="843" r="5" fill="#ffffff" opacity="0.85"/>
+  <circle cx="185.5" cy="821.5" r="3.5" fill="#ffffff" opacity="0.65"/>
+  <polygon points="248,790 251.182,804.818 266,808 251.182,811.182 248,826 244.818,811.182 230,808 244.818,804.818" fill="#ffffff"/>
+</svg>

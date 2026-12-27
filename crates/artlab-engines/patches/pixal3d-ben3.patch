@@ -1,0 +1,126 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index ab3043c..e967dc2 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -152,6 +152,7 @@ add_library(trellis_core STATIC
+   src/preprocess.cpp
+   src/uv_bake.cpp
+   src/birefnet.cpp
++  ben3/ben3.cpp
+   thirdparty/xatlas/xatlas.cpp
+   thirdparty/meshoptimizer/simplifier.cpp
+   src/tri_bvh.cpp
+@@ -169,7 +170,7 @@ add_library(trellis_core STATIC
+   src/pixal3d_postprocess.cpp
+   src/graph_dump.cpp
+ )
+-target_include_directories(trellis_core PUBLIC include ${GGML_DIR}/include ${CMAKE_SOURCE_DIR}/thirdparty/stb ${CMAKE_SOURCE_DIR}/thirdparty/xatlas ${CMAKE_SOURCE_DIR}/thirdparty/meshoptimizer ${CMAKE_SOURCE_DIR}/thirdparty/fqms)
++target_include_directories(trellis_core PUBLIC include ben3 ${GGML_DIR}/include ${CMAKE_SOURCE_DIR}/thirdparty/stb ${CMAKE_SOURCE_DIR}/thirdparty/xatlas ${CMAKE_SOURCE_DIR}/thirdparty/meshoptimizer ${CMAKE_SOURCE_DIR}/thirdparty/fqms)
+ target_compile_definitions(trellis_core PRIVATE TRELLIS_GIT_COMMIT="${TRELLIS_GIT_COMMIT}" TRELLIS_GIT_DIRTY=${TRELLIS_GIT_DIRTY} TRELLIS_BUILD_TIMESTAMP="${TRELLIS_BUILD_TIMESTAMP_UTC}" TRELLIS_APP_VERSION="${TRELLIS_APP_VERSION}")
+ target_link_libraries(trellis_core PUBLIC ggml ggml-base ggml-cpu)
+ # flow_t_schedule()/the guidance-interval decision (src/flow_runner.cpp) must reproduce numpy
+diff --git a/include/preprocess.h b/include/preprocess.h
+index 47744ad..573c9bb 100644
+--- a/include/preprocess.h
++++ b/include/preprocess.h
+@@ -21,6 +21,8 @@ bool image_has_alpha(const std::string& path);
+ // bbox-crop and premultiply -> square RGBA uint8 cutout
+ // (size returned in `sz`). bm = loaded birefnet model, gpu = device for the deform kernel.
+ std::vector<unsigned char> birefnet_cutout(const std::string& path, const Model& bm, int gpu, int& sz);
++// alpha [W*H] (>0.8 = foreground) -> bbox crop (10% margin) + premultiplied square RGBA uint8 (artlab: shared with ben3).
++std::vector<unsigned char> alpha_to_cutout(const unsigned char* rgba, int W, int H, const std::vector<float>& alpha, int& sz);
+ // Resize a square RGB/RGBA-uint8 cutout to SxS, ImageNet-normalize -> [3,S,S] torch CHW.
+ std::vector<float> normalize_cutout(const std::vector<unsigned char>& rgb, int sz, int S);
+ } // namespace trellis
+diff --git a/include/trellis_args.h b/include/trellis_args.h
+index 7553705..21afb96 100644
+--- a/include/trellis_args.h
++++ b/include/trellis_args.h
+@@ -70,7 +70,8 @@ struct TrellisParams {
+     int  hr_res     = 1024;     // HR cascade target resolution (1024 / 1536)
+     int  max_tokens = 49152;    // HR token budget (backoff floors at 1024)
+ 
+-    int birefnet = -1;          // bg removal: 1 BiRefNet, 0 white-threshold, -1 auto
++    int birefnet = -1;          // bg removal: 1 BiRefNet, 2 BEN3 (artlab), 0 white-threshold, -1 auto
++    std::string ben3_model;     // --ben3-model FILE (default: <models>/ben3.gguf)
+                                 // (auto: keep a pre-matted image's alpha; else BiRefNet when
+                                 // birefnet.gguf is present; threshold as last resort. The
+                                 // threshold matte reads specular highlights [min(RGB)>=232]
+diff --git a/src/preprocess.cpp b/src/preprocess.cpp
+index 6403547..c9db980 100644
+--- a/src/preprocess.cpp
++++ b/src/preprocess.cpp
+@@ -29,7 +29,7 @@ std::vector<float> normalize_cutout(const std::vector<unsigned char>& rgb, int s
+ }
+ 
+ // alpha [W*H] (>0.8 = foreground) -> bbox crop (10% margin) + premultiplied square RGBA uint8.
+-static std::vector<unsigned char> alpha_to_cutout(const unsigned char* rgba, int W, int H,
++std::vector<unsigned char> alpha_to_cutout(const unsigned char* rgba, int W, int H,
+                                                   const std::vector<float>& alpha, int& sz) {
+     int xmin = W, ymin = H, xmax = -1, ymax = -1;
+     for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x)
+diff --git a/src/trellis_args.cpp b/src/trellis_args.cpp
+index 41dc365..7677221 100644
+--- a/src/trellis_args.cpp
++++ b/src/trellis_args.cpp
+@@ -85,6 +85,7 @@ void print_usage(const char* argv0, bool server) {
+         "                          is present. The plain threshold matte cuts out specular\n"
+         "                          highlights, which the flow then turns into holes.)\n"
+         "      --birefnet          alias for --bg-removal birefnet\n"
++        "      --bg-removal ben3   BEN3 (artlab); --ben3-model FILE (default <models>/ben3.gguf)\n"
+         "      --no-texture        geometry only\n"
+         "      --xatlas            xatlas UV unwrap (default)\n"
+         "      --box-uv            voxel-native box projection (faster)\n"
+@@ -178,7 +179,8 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
+                                                   if (!parse_float_strict(v, p.mesh_scale) || !std::isfinite(p.mesh_scale) || p.mesh_scale <= 0.0f) {
+                                                       fprintf(stderr, "[trellis] --mesh-scale expects a finite value > 0, got '%s'\n", v); return false; }
+                                                   p.mesh_scale_set = true; }
+-        else if (a == "--bg-removal")           { const char* v = need(a.c_str()); if (!v) return false; p.birefnet = (std::strcmp(v, "birefnet") == 0) ? 1 : 0; }
++        else if (a == "--bg-removal")           { const char* v = need(a.c_str()); if (!v) return false; p.birefnet = (std::strcmp(v, "birefnet") == 0) ? 1 : (std::strcmp(v, "ben3") == 0) ? 2 : 0; }
++        else if (a == "--ben3-model")           { const char* v = need(a.c_str()); if (!v) return false; p.ben3_model = v; }
+         else if (a == "--birefnet")             { p.birefnet = 1; }
+         else if (a == "--no-texture")           { p.texture = false; }
+         else if (a == "--xatlas")               { p.xatlas = true; }
+diff --git a/src/trellis_cli.cpp b/src/trellis_cli.cpp
+index 9d08737..665ddcf 100644
+--- a/src/trellis_cli.cpp
++++ b/src/trellis_cli.cpp
+@@ -3,6 +3,7 @@
+ // Models are loaded/freed per stage to keep VRAM modest.
+ #include "trellis_model.h"
+ #include "preprocess.h"
++#include "ben3.h"
+ #include "dinov3.h"
+ #include "flow_runner.h"
+ #include "ss_decoder.h"
+@@ -850,7 +851,7 @@ int trellis_run(const trellis::TrellisParams& cfg) {
+     { FILE* bf = fopen((M + "/birefnet.gguf").c_str(), "rb");
+       if (bf) { fclose(bf); have_biref = true; } }
+     for (size_t v = 0; v < input_images.size(); ++v) {
+-        bool br = cfg.birefnet == 1;
++        bool br = cfg.birefnet >= 1;
+         if (cfg.birefnet < 0) {
+             if (trellis::image_has_alpha(input_images[v])) br = false;
+             else br = have_biref;
+@@ -866,16 +867,18 @@ int trellis_run(const trellis::TrellisParams& cfg) {
+                    " bright highlights may punch holes)\n");
+     }
+ 
++    const bool ben3 = cfg.birefnet == 2;   // artlab: BEN3 in place of BiRefNet (docs/images-for-3d.md#cut-out)
+     trellis::Model bm;
+-    if (need_biref) bm = trellis::Model::load(M + "/birefnet.gguf", gpu);
++    if (need_biref) bm = trellis::Model::load(ben3 ? (cfg.ben3_model.empty() ? M + "/ben3.gguf" : cfg.ben3_model) : M + "/birefnet.gguf", gpu);
+     for (size_t v = 0; v < input_images.size(); ++v) {
+         const std::string& img = input_images[v];
+         printf("[1/6] preprocess view%zu/%zu %s (%s, %s)\n",
+                v + 1, input_images.size(), img.c_str(),
+-               use_biref[v] ? "BiRefNet bg removal" : "alpha/threshold matte",
++               use_biref[v] ? (ben3 ? "BEN3 bg removal" : "BiRefNet bg removal") : "alpha/threshold matte",
+                cascade ? "1024 cascade" : "512");
+         if (use_biref[v]) {
+-            cutout_bank[v] = trellis::birefnet_cutout(img, bm, gpu < 0 ? 0 : gpu, cut_sz_bank[v]);
++            cutout_bank[v] = ben3 ? trellis::ben3_cutout(img, bm, cut_sz_bank[v])
++                                  : trellis::birefnet_cutout(img, bm, gpu < 0 ? 0 : gpu, cut_sz_bank[v]);
+         } else {
+             cutout_bank[v] = trellis::threshold_cutout(img, cut_sz_bank[v]);
+         }

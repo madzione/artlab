@@ -1,0 +1,93 @@
+diff --git a/examples/common/common.cpp b/examples/common/common.cpp
+index 5cc4018..89e1af5 100644
+--- a/examples/common/common.cpp
++++ b/examples/common/common.cpp
+@@ -1207,6 +1207,10 @@ ArgOptions SDGenerationParams::get_options() {
+          "--qwen-image-layers",
+          "number of Qwen Image Layered layers; latent/output count is layers + 1 (default: 3)",
+          &qwen_image_layers},
++        {"",
++         "--ref-image-pixels",
++         "pixels each reference image is fitted to before the VAE; 0 uses the model's own size (default: 0)",
++         &ref_image_pixels},
+         {"",
+          "--video-frames",
+          "video frames; unset uses the library default",
+@@ -2178,6 +2182,7 @@ bool SDGenerationParams::from_json_str(
+     load_if_exists("height", height);
+     load_if_exists("batch_count", batch_count);
+     load_if_exists("qwen_image_layers", qwen_image_layers);
++    load_if_exists("ref_image_pixels", ref_image_pixels);
+     load_if_exists("video_frames", video_frames);
+     load_if_exists("fps", fps);
+     load_if_exists("upscale_repeats", upscale_repeats);
+@@ -2681,6 +2686,7 @@ SDOptPtr SDGenerationParams::to_image_opt() {
+     opt.set_int("seed", seed);
+     opt.set_int("batch_count", batch_count);
+     opt.set_int("qwen_image_layers", qwen_image_layers);
++    opt.set_int("ref_image_pixels", ref_image_pixels);
+     opt.set_image("control_image", control_image.get());
+     opt.set_float("control_strength", control_strength);
+     opt.set_string("control_type", control_type);
+diff --git a/examples/common/common.h b/examples/common/common.h
+index 4052e5d..f323501 100644
+--- a/examples/common/common.h
++++ b/examples/common/common.h
+@@ -224,6 +224,7 @@ struct SDGenerationParams {
+     std::optional<int> height;
+     std::optional<int> batch_count;
+     std::optional<int> qwen_image_layers;
++    std::optional<int> ref_image_pixels;
+     std::optional<int64_t> seed;
+     std::optional<float> strength;
+     std::optional<float> control_strength;
+diff --git a/src/api/generation_image.cpp b/src/api/generation_image.cpp
+index 37298b1..e6becde 100644
+--- a/src/api/generation_image.cpp
++++ b/src/api/generation_image.cpp
+@@ -40,7 +40,8 @@ namespace sd::api {
+                 width  = target_width;
+                 height = target_height;
+             } else {
+-                const int pixels = version == VERSION_QWEN_IMAGE_2_1 ? target_width * target_height : 1024 * 1024;
++                const int own    = version == VERSION_QWEN_IMAGE_2_1 ? target_width * target_height : 1024 * 1024;
++                const int pixels = request.image.ref_image_pixels > 0 ? request.image.ref_image_pixels : own;
+                 if (version == VERSION_FIBO2) {
+                     std::tie(width, height) = sd::select_image_size_bucket(width, height, pixels, factor, target_width, target_height);
+                 } else {
+diff --git a/src/api/options.cpp b/src/api/options.cpp
+index fa555d2..cf5b214 100644
+--- a/src/api/options.cpp
++++ b/src/api/options.cpp
+@@ -372,6 +372,7 @@ static void add_generation_specs(std::vector<ParamSpec>& specs) {
+     img.choice("control_type", &sd::ImageConfig::control_type, str_to_sd_control_type, SD_CONTROL_TYPE_COUNT);
+     img.image("mask_image", &sd::ImageConfig::mask_image);
+     img.integer("qwen_image_layers", &sd::ImageConfig::qwen_image_layers, 0, INT32_MAX);
++    img.integer("ref_image_pixels", &sd::ImageConfig::ref_image_pixels, 0, INT32_MAX);
+ 
+     vid.frames("control_frames", &sd::VideoConfig::control_frames, &sd::VideoConfig::control_frames_size);
+     vid.image("end_image", &sd::VideoConfig::end_image);
+diff --git a/src/config.cpp b/src/config.cpp
+index eb482e8..446f20b 100644
+--- a/src/config.cpp
++++ b/src/config.cpp
+@@ -85,6 +85,7 @@ namespace sd {
+         batch_count       = 1;
+         control_strength  = 0.9f;
+         qwen_image_layers = 3;
++        ref_image_pixels  = 0;
+         circular_x        = false;
+         circular_y        = false;
+         vae_tiling_params = {false, false, 0, 0, 0.5f, 0.0f, 0.0f, nullptr};
+diff --git a/src/config.h b/src/config.h
+index cc1777a..459564e 100644
+--- a/src/config.h
++++ b/src/config.h
+@@ -165,6 +165,7 @@ namespace sd {
+         sd::CacheConfig cache{};
+         HiresConfig hires{};
+         int qwen_image_layers{};
++        int ref_image_pixels{};
+         bool circular_x{};
+         bool circular_y{};
+         enum sd_control_type_t control_type {};

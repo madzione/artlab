@@ -1,0 +1,15 @@
+wtivo-cli: artlab's Linux port of WTiVo (WatertightVoxel Optimizer), see artlab docs/watertight.md.
+
+WTiVo: https://github.com/Mstafa-awad/WTiVo-WatertightVoxel (commit 7a0ac7c), Apache-2.0 source files.
+It combines CelloCut (https://github.com/rangeryx-66/CelloCut, Apache-2.0) and FaithC
+(https://github.com/Luo-Yihao/FaithC, Apache-2.0).
+
+The files in this folder are Apache-2.0: wtivo_vdb.cpp keeps WTiVo's field and FaithC code, the others are
+artlab's (the driver, the CPU and Vulkan max-flow, the CGAL glue).
+
+The built program links CGAL's 3D triangulation, which is GPL-3.0-or-later, so wtivo-cli as a whole is
+distributed under GPL-3.0-or-later. It is a separate program that artlab runs as a child process; artlab
+itself stays Apache-2.0. Meshes it makes carry no licence duties.
+
+Libraries from the system: OpenVDB (Apache-2.0), CGAL (GPL-3.0-or-later / LGPL-3.0-or-later), oneTBB
+(Apache-2.0), the Vulkan loader (Apache-2.0).

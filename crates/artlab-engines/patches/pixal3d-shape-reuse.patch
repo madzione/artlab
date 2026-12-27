@@ -1,0 +1,108 @@
+diff --git a/src/trellis_cli.cpp b/src/trellis_cli.cpp
+index eb5a91f..be8d2a4 100644
+--- a/src/trellis_cli.cpp
++++ b/src/trellis_cli.cpp
+@@ -298,6 +298,51 @@ static void mv_warn_view_count(const std::string& variant, int V) {
+                         "single-view weights on 85 subjects).\n", V);
+ }
+ 
++// artlab: the finished shape of a run, kept in a file so that a later run can paint it again from other pictures
++// (PIXAL3D_SAVE_SHAPE, PIXAL3D_LOAD_SHAPE). The file is: int32 count, int32 resolution, count x 3 int32 voxels on the
++// resolution/16 grid, count x 32 float32 shape latents as they leave the flow (normalised).
++struct KeptShape {
++    int res = 0;
++    vector<std::array<int,3>> voxels;
++    vector<float> latents;
++
++    static const char* path(const char* variable) {
++        const char* p = std::getenv(variable);
++        return p && *p ? p : nullptr;
++    }
++
++    bool write(const char* file) const {
++        FILE* f = fopen(file, "wb");
++        if (!f) return false;
++        const int32_t head[2] = {(int32_t)voxels.size(), res};
++        bool ok = fwrite(head, sizeof head, 1, f) == 1;
++        ok = ok && fwrite(voxels.data(), sizeof voxels[0], voxels.size(), f) == voxels.size();
++        ok = ok && fwrite(latents.data(), sizeof(float), latents.size(), f) == latents.size();
++        return fclose(f) == 0 && ok;
++    }
++
++    // What is wrong with the file, or null.
++    const char* read(const char* file) {
++        FILE* f = fopen(file, "rb");
++        if (!f) return "it can't be opened";
++        int32_t head[2] = {0, 0};
++        const char* wrong = nullptr;
++        if (fread(head, sizeof head, 1, f) != 1 || head[0] <= 0 || head[0] > (1 << 24) || head[1] < 16 || head[1] > 4096 || head[1] % 16) {
++            wrong = "it isn't a saved shape";
++        } else {
++            res = head[1];
++            voxels.resize((size_t)head[0]);
++            latents.resize((size_t)head[0] * 32);
++            if (fread(voxels.data(), sizeof voxels[0], voxels.size(), f) != voxels.size() ||
++                fread(latents.data(), sizeof(float), latents.size(), f) != latents.size() || fgetc(f) != EOF)
++                wrong = "it isn't as long as it should be";
++            for (const auto& v : voxels) for (int c : v) if (!wrong && (c < 0 || c >= res / 16)) wrong = "a voxel is outside its grid";
++        }
++        fclose(f);
++        return wrong;
++    }
++};
++
+ int trellis_run_mv(const trellis::TrellisParams& cfg) {
+     setvbuf(stdout, nullptr, _IONBF, 0);
+     uint32_t run_seed = cfg.seed;
+@@ -357,6 +402,15 @@ int trellis_run_mv(const trellis::TrellisParams& cfg) {
+     auto cond_stage_begin = [&]() { t_stage = now(); t_lap = t_stage; cond_acc = 0.0; };
+     auto cond_stage_end = [&](const char* stage) { printf("      [cond] %s accounted (%.1fs)\n", stage, cond_acc); };
+ 
++    int hr_res = cfg.hr_res;
++    vector<std::array<int,3>> shc;
++    vector<float> slat_norm;
++    if (const char* file = KeptShape::path("PIXAL3D_LOAD_SHAPE")) {
++        KeptShape kept;
++        if (const char* wrong = kept.read(file)) { fprintf(stderr, "[trellis] can't use the shape in %s: %s\n", file, wrong); return 1; }
++        hr_res = kept.res; shc = std::move(kept.voxels); slat_norm = std::move(kept.latents);
++        printf("      shape from %s: %d tokens @res%d, stages 2 and 3 skipped\n", file, (int)shc.size(), hr_res);
++    } else {   // up to where the shape is known; not indented, to stay close to upstream
+     printf("[2/6] SS proj conditioning + flow\n");
+     vector<std::array<int,3>> coords;
+     {
+@@ -426,8 +480,6 @@ int trellis_run_mv(const trellis::TrellisParams& cfg) {
+       cond_lap("load shape_dec");
+       hr_coords = trellis::shape_upsample(m, lr_dn, coords); m.free(); }
+     cond_lap("shape_upsample (decoder stages, coords only)");
+-    int hr_res = cfg.hr_res;
+-    vector<std::array<int,3>> shc;
+     for (;;) {
+         // Pixal3DImageTo3DPipeline.run()'s OWN inlined 1024_cascade/1536_cascade
+         // quantization (verified against tools/ref_pixal3d_hr_sample.py's fixture,
+@@ -455,10 +507,8 @@ int trellis_run_mv(const trellis::TrellisParams& cfg) {
+         hr_res -= 128;
+     }
+     const int grid = hr_res / 16;
+-    const int RES = hr_res;
+     cond_lap("quantize res512 -> grid (std::set)");
+ 
+-    vector<float> slat_norm;
+     {
+         trellis::Pixal3dCond c;
+         { trellis::Model dino = trellis::Model::load(M + "/dinov3.gguf", gpu);
+@@ -481,7 +531,15 @@ int trellis_run_mv(const trellis::TrellisParams& cfg) {
+         if (slat_norm.empty()) return 1;
+         cond_lap("flow (load + runner + sampler)");
+     }
++    }
++    const int grid = hr_res / 16;
++    const int RES = hr_res;
+     const int N = (int)shc.size();
++    if (const char* file = KeptShape::path("PIXAL3D_SAVE_SHAPE")) {
++        // The model is worth more than the chance to repaint it: a full disk doesn't end the run.
++        if (KeptShape{hr_res, shc, slat_norm}.write(file)) printf("      shape saved to %s\n", file);
++        else fprintf(stderr, "[trellis] the shape could not be saved to %s\n", file);
++    }
+     vector<float> slat_dn(slat_norm.size());
+     for (int n = 0; n < N; ++n) for (int c = 0; c < 32; ++c)
+         slat_dn[(size_t)c + 32*n] = slat_norm[(size_t)c + 32*n]*SHAPE_STD[c] + SHAPE_MEAN[c];

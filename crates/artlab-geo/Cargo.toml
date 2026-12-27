@@ -1,0 +1,26 @@
+[package]
+name = "artlab-geo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+ab_glyph = "0.2"
+png = "0.18"
+image = { workspace = true }
+glam = { workspace = true }
+parry3d = "0.31"
+fast-surface-nets = "0.2"
+ndshape = "0.3"
+mikktspace = "0.3"
+rayon = "1.12"
+zip = { workspace = true }
+spade = "2.15"
+artlab-xatlas = { path = "../artlab-xatlas" }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+artlab-engines = { workspace = true }

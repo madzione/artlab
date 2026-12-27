@@ -1,0 +1,55 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.90"
+
+[workspace.dependencies]
+artlab-core = { path = "crates/artlab-core" }
+artlab-engines = { path = "crates/artlab-engines" }
+artlab-geo = { path = "crates/artlab-geo" }
+artlab-app = { path = "crates/artlab-app" }
+artlab-pipeline = { path = "crates/artlab-pipeline" }
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "process", "io-util", "sync", "fs", "time"] }
+tokio-util = "0.7"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
+futures-util = "0.3"
+sha2 = "0.11"
+hex = "0.4"
+regex = "1"
+directories = "6"
+chrono = { version = "0.4", features = ["serde"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
+glam = "0.30"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive"] }
+zip = { version = "6", default-features = false, features = ["deflate"] }
+uuid = { version = "1", features = ["v4"] }
+bevy = { version = "0.20", default-features = false }
+bevy_egui = "0.43"
+egui-phosphor = "0.14"
+# The font reader egui uses itself: checks a system font before egui gets it (egui panics on one it can't read).
+skrifa = "0.44"
+bevy_panorbit_camera = "0.36"
+rfd = "0.18"
+tempfile = "3"
+half = "2.7"
+base64 = "0.23"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"

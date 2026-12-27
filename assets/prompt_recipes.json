@@ -1,0 +1,61 @@
+{
+  "about": "What Create knows about prompts. `add` goes behind a description, `tips` stand beside it, and `warnings` are for words that lead to a poor 3D model or rig. Used by the studio and the command line.",
+  "goals": {
+    "character": {
+      "label": "A moving character",
+      "add": "the whole figure from head to feet, seen straight from the front, in a relaxed A-pose: both arms straight, lowered to about 45 degrees and well away from the torso, open empty hands with the palms down, legs slightly apart, both eyes open, large and clearly drawn with visible lids, nothing else in the picture, plain light grey backdrop, soft and even studio light",
+      "tips": [
+        "One figure from head to feet. The A-pose and the backdrop are added for you.",
+        "Leave the hands empty. Make weapons, shields and bags as props of their own.",
+        "Faces turn out best in a soft 3D look. Flat cel shading gives the build little to go by.",
+        "Name materials and wear: \"scuffed leather boots\", \"brushed steel\".",
+        "Describe what is there. A thing you rule out, as in \"no hat\", often appears.",
+        "Close-fitting clothes move better than capes and long skirts."
+      ]
+    },
+    "prop": {
+      "label": "A prop",
+      "add": "one single object, shown completely and in the middle of the picture, nothing else around it, plain light grey backdrop, soft and even studio light",
+      "tips": [
+        "One thing per picture, with room on every side.",
+        "Name its materials: oak, wrought iron, green glass, slate.",
+        "Solid shapes only. Smoke, sparks and light trails can't be built."
+      ]
+    },
+    "set": {
+      "label": "A prop set",
+      "add": "nine separate objects laid out in three rows of three, each in its own natural, rich colours, all in one style and at about the same size, every object seen from the same three-quarter angle slightly above, wide empty gaps on all sides so that nothing touches or overlaps, each object complete, plain light grey backdrop, soft and even studio light, without text, labels, frames or dividing lines",
+      "tips": [
+        "Nine things in a 3×3 grid work best.",
+        "List them row by row from the top left. The models get these names.",
+        "Choose things of similar size: a ring beside a wardrobe comes out tiny or huge."
+      ]
+    },
+    "picture": {
+      "label": "A picture",
+      "tips": [
+        "Nothing is added to your words here.",
+        "Want a 3D model of it later? Pick Prop or Character instead."
+      ]
+    },
+    "upload": {
+      "label": "Your own picture",
+      "tips": [
+        "Best is one subject on a plain or transparent background, not cut off at the edges.",
+        "Straight from the front, or turned a little.",
+        "At least 1024 pixels, without lettering across it.",
+        "To animate a character: arms away from the body, hands empty."
+      ]
+    }
+  },
+  "warnings": [
+    {"goals": ["character"], "words": ["cape", "cloak", "robe", "kimono", "overcoat", "long coat", "ball gown", "gown", "long dress", "wide skirt", "scarf", "veil", "banner"], "say": "Loose cloth has no bones of its own: the legs and arms drag it along. Close-fitting clothes move better."},
+    {"goals": ["character"], "words": ["holding", "holds", "carrying", "carries", "gripping", "in hand", "in his hand", "in her hand", "in their hand", "on his shoulder", "on her shoulder", "riding"], "say": "What a character holds or sits on becomes one piece with it. Make it as a prop of its own."},
+    {"goals": ["character"], "words": ["running", "jumping", "sitting", "kneeling", "crouching", "lying", "leaning", "flying", "fighting", "dancing", "arms crossed", "hands on hips", "back view"], "say": "A skeleton fits best to a figure standing in an A-pose, which is added for you. The moves come later."},
+    {"goals": ["character"], "words": ["ponytail", "braids", "long hair", "tail", "wings", "tentacles", "antennae", "extra arms"], "say": "The human skeleton has no bones for hair, tails or wings. To give them some, rig it as Any shape."},
+    {"goals": ["character", "prop", "set"], "words": ["glow", "glowing", "neon light", "smoke", "steam", "fire", "flames", "lightning", "sparks", "mist", "dust cloud", "splash", "motion blur", "bokeh"], "say": "Light, smoke and splashes have no surface that could be built. Describe only what is solid."},
+    {"goals": ["character", "prop", "set"], "words": ["landscape", "forest", "street", "city", "interior", "on a table", "on the ground", "in front of", "background", "sunset", "crowd"], "say": "Only the thing itself is built. Leave out what is around it; a plain backdrop is added for you."},
+    {"goals": ["prop"], "words": ["collection", "assortment", "several", "pile of", "pair of", "various"], "say": "Several things in one picture become one model. A prop sheet makes a model of each."},
+    {"goals": ["prop", "set"], "words": ["transparent", "see-through", "wireframe", "cobweb", "lace", "chain-link"], "say": "Clear glass and fine nets come out solid. Coloured glass and closed shapes work better."}
+  ]
+}

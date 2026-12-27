@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=artlab
+GenericName=3D asset studio
+Comment=Pictures, 3D models, game-ready assets, rigs and moves
+Exec=artlab
+Icon=artlab
+Terminal=false
+Categories=Graphics;3DGraphics;
+StartupWMClass=artlab

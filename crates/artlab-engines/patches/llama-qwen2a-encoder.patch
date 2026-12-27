@@ -1,0 +1,110 @@
+Qwen2.5-Omni's sound encoder as upstream runs it, for the ACE-Step Captioner (docs/prompt-helper.md#describe-a-song): convolution in 200-frame
+chunks, positions 0..99 in each, attention inside each block of 100. Without it the captioner calls a slow piano piece
+"virtuosic and frantic" and metal "chiptune".
+From https://github.com/koda-dernet/acestep-captioner, patches/0002-mtmd-qwen2a-encoder-match.patch, MIT,
+Copyright (c) 2026 Gabriel Arévalo (koda-dernet), made for llama.cpp b10796. artlab's change: the mask in F16, which
+b13435's flash attention asks for.
+
+diff --git a/tools/mtmd/models/whisper-enc.cpp b/tools/mtmd/models/whisper-enc.cpp
+index e755990..37441e3 100644
+--- a/tools/mtmd/models/whisper-enc.cpp
++++ b/tools/mtmd/models/whisper-enc.cpp
+@@ -9,18 +9,31 @@ ggml_cgraph * mtmd_graph_whisper_enc::build() {
+ 
+     // conv1d block
+     {
+-        // convolution + gelu
+-        ggml_tensor * cur = ggml_conv_1d_ph(ctx0, model.conv1d_1_w, inp, 1, 1);
+-        cur = ggml_add(ctx0, cur, model.conv1d_1_b);
+-
+-        cur = ggml_gelu_erf(ctx0, cur);
+-
+-        cur = ggml_conv_1d_ph(ctx0, model.conv1d_2_w, cur, 2, 1);
+-        cur = ggml_add(ctx0, cur, model.conv1d_2_b);
+-
+-        cur = ggml_gelu_erf(ctx0, cur);
+-        // transpose
+-        inp = ggml_cont(ctx0, ggml_transpose(ctx0, cur));
++        auto conv_chunk = [&](ggml_tensor * input) {
++            ggml_tensor * cur = ggml_conv_1d_ph(ctx0, model.conv1d_1_w, input, 1, 1);
++            cur = ggml_add(ctx0, cur, model.conv1d_1_b);
++            cur = ggml_gelu_erf(ctx0, cur);
++            cur = ggml_conv_1d_ph(ctx0, model.conv1d_2_w, cur, 2, 1);
++            cur = ggml_add(ctx0, cur, model.conv1d_2_b);
++            cur = ggml_gelu_erf(ctx0, cur);
++            return ggml_cont(ctx0, ggml_transpose(ctx0, cur));
++        };
++
++        if (proj_type == PROJECTOR_TYPE_QWEN2A) {
++            constexpr int64_t qwen2a_chunk_frames = 200;
++            GGML_ASSERT(n_frames % qwen2a_chunk_frames == 0);
++            ggml_tensor * chunked = nullptr;
++            for (int64_t offset = 0; offset < n_frames; offset += qwen2a_chunk_frames) {
++                ggml_tensor * input_chunk = ggml_view_2d(
++                    ctx0, inp, qwen2a_chunk_frames, img.ny(), inp->nb[1], offset * inp->nb[0]);
++                input_chunk = ggml_cont(ctx0, input_chunk);
++                ggml_tensor * encoded_chunk = conv_chunk(input_chunk);
++                chunked = chunked == nullptr ? encoded_chunk : ggml_concat(ctx0, chunked, encoded_chunk, 1);
++            }
++            inp = chunked;
++        } else {
++            inp = conv_chunk(inp);
++        }
+         cb(inp, "after_conv1d", -1);
+     }
+ 
+@@ -31,17 +44,48 @@ ggml_cgraph * mtmd_graph_whisper_enc::build() {
+     GGML_ASSERT(model.layers[0].v_b);
+     GGML_ASSERT(!model.layers[0].k_b); // no bias for k
+ 
+-    ggml_tensor * pos_embd_selected = ggml_view_2d(
+-        ctx0, model.position_embeddings,
+-        model.position_embeddings->ne[0], n_pos,
+-        model.position_embeddings->nb[1], 0
+-    );
++    ggml_tensor * pos_embd_selected;
++    if (proj_type == PROJECTOR_TYPE_QWEN2A) {
++        constexpr int64_t qwen2a_position_rows = 100;
++        ggml_tensor * pos_embd_chunk = ggml_view_2d(
++            ctx0, model.position_embeddings,
++            model.position_embeddings->ne[0], qwen2a_position_rows,
++            model.position_embeddings->nb[1], 0);
++        ggml_tensor * pos_embd_target = ggml_new_tensor_2d(
++            ctx0, GGML_TYPE_F32, model.position_embeddings->ne[0], n_pos);
++        inp = ggml_add(ctx0, inp, ggml_repeat(ctx0, pos_embd_chunk, pos_embd_target));
++        pos_embd_selected = nullptr;
++    } else {
++        pos_embd_selected = ggml_view_2d(
++            ctx0, model.position_embeddings,
++            model.position_embeddings->ne[0], n_pos,
++            model.position_embeddings->nb[1], 0);
++    }
++    build_vit_opts vit_opts;
++    if (proj_type == PROJECTOR_TYPE_QWEN2A) {
++        // Qwen2.5-Omni splits the mel sequence into 200-frame chunks before
++        // conv2, leaving blocks of 100 positions for encoder self-attention.
++        // The projector GGUF predates an attention-window hparam, so preserve
++        // compatibility by using the reference model's fixed default here.
++        constexpr int64_t qwen2a_attn_window = 100;
++        ggml_tensor * block_ids = ggml_floor(ctx0, ggml_scale(
++            ctx0, ggml_arange(ctx0, 0, n_pos, 1), 1.0f / qwen2a_attn_window));
++        ggml_tensor * key_blocks = ggml_repeat_4d(ctx0, block_ids, n_pos, n_pos, 1, 1);
++        ggml_tensor * block_delta = ggml_abs(ctx0, ggml_sub(
++            ctx0, key_blocks, ggml_transpose(ctx0, key_blocks)));
++        ggml_tensor * same_block = ggml_step(ctx0, ggml_scale_bias(
++            ctx0, block_delta, -1.0f, 0.5f));
++        vit_opts.attn_mask = ggml_cast(ctx0, ggml_log(ctx0, same_block), GGML_TYPE_F16);
++        ggml_set_name(vit_opts.attn_mask, "qwen2a_block_attn_mask");
++    }
++
+     ggml_tensor * cur = build_vit(
+                             inp, n_pos,
+                             NORM_TYPE_NORMAL,
+                             hparams.ffn_op,
+                             pos_embd_selected,
+-                            nullptr);
++                            nullptr,
++                            vit_opts);
+ 
+     cb(cur, "after_transformer", -1);
+ 

@@ -1,0 +1,185 @@
+# Image studio
+
+Everything Qwen-Image 2.1 can do with pictures, in seven tools and a board view. It shares the gallery, the queue for the GPU and the library with the other
+studios; **Make 3D** sends any picture to the 3D studio.
+
+| Tool | Does | Command line |
+|---|---|---|
+| **Generate** | text to pictures: seven shapes, about 1 or 4 megapixels, transparent backgrounds | `image generate "…"` |
+| **Edit** | changes a picture by a sentence, and by marks drawn on it | `image edit "…" --source P [--marks m.png]` |
+| **Inpaint** | redraws only a painted area | `image inpaint "…" --source P --mask m.png` |
+| **Compose** | up to ten pictures into one | `image compose "@knight in @tavern" --pictures a,b` |
+| **Extend** | draws past the edges, or zooms out | `image extend --source P --extend L,T,R,B` |
+| **[Extract](#extract)** | makes a picture of each person, animal or object in a picture | `image extract "dog, ball" --source P` |
+| **Finish** | enlarges, cuts out, saves a copy | `image upscale`, `cutout`, `redraw` |
+
+## Working with it
+
+- **Versions.** Every result is a new version of the same picture; nothing is overwritten. A version picked in the strip becomes the one the tool works on, and
+  the marks or masks stay when the size is the same.
+- **A 3D asset's own picture is never changed** here. The first edit of one makes a new picture. Its own picture is changed in 3D › Picture.
+- **Leave out** is a field of its own. At guidance 1 and with Fast, the model has no negative pass, so the field is switched off.
+- **LoRAs** from the model folder can be switched on in Generate, Edit, Inpaint and Compose, each with a strength.
+- **Boards** are labels: one picture can be on several. Pictures come in by a button or by dropping them on the window.
+- **Improve wording**, **Change wording** and **Describe a picture** come from the prompt helper ([prompt-helper.md](prompt-helper.md)).
+
+### Edit with marks
+
+Circles, arrows, a free pen and short notes in red, green or blue are drawn into the picture the model sees, and the sentence can name them: "replace the
+candle in the red circle". artlab adds a request to remove the marks. By default everything outside the marked area is put back exactly, because an
+edit otherwise changes the whole picture's tone.
+
+Up to nine more pictures can be borrowed from: "put the hat from picture 2 on her". Picture 1 is the one being edited. A click on a borrowed picture, or on
+its chip under the sentence, puts its name in at the cursor.
+
+### Inpaint
+
+Masks are painted with a brush, an eraser, a lasso or a box; a picture can have several, with names. *Subject* and *Background* come from the cut-out model in
+under a second. The model sees the picture with the area greyed out. So **describe what goes there**, not what to remove: naming the old thing
+brings it back.
+
+### Compose
+
+Each picture has a short name to use in the sentence, such as `@knight`; a click on its chip puts it in at the cursor. All references together get the pixels
+of three at 512², whatever their number: with three at 1024² each the model's cache no longer fit, a run took 625 s instead of 131 s, and the result was
+worse.
+
+### Extend
+
+The picture is set into a larger frame and the new border is drawn at full strength, with the original as a small reference. That keeps the tone; without the
+reference a brightness step showed at both edges. An empty sentence continues the scene with the words that first drew it. At most 2048 × 2048.
+
+### Finish
+
+- **Upscale** two or four times with Real-ESRGAN in seconds, or **Redraw details** with Qwen-Image (about 4½ minutes for 2048²).
+- **Cut out** with BEN3 (sharp, under a second) or with Qwen-Image itself, for hair, glass and smoke. The latter needs the subject named.
+- **Save a copy** as PNG, WebP or JPEG, with the words and the seed in the file.
+
+## Extract
+
+Every person, animal or object of a picture becomes a transparent picture of its own. The source stays as it is. The new pictures go on its boards.
+
+What to take out is said in one of three ways:
+
+| | On the command line | Finds | Time |
+|---|---|---|---|
+| **Words** | `"dog, ball"` | every instance of each name | 1 to 2 s |
+| **Click** | `--at X,Y`, more `--at` and `--not` | the thing there; Shift-click adds a missed part, right-click takes a part away | 1 to 2 s |
+| **Everything** | `--everything` | what the prompt helper names; not what takes less than 0.4 % of the picture, and at most eight of a kind | about 8 s |
+
+What is found is outlined on the picture and listed, each thing in its colour. A tick in the list, or a click on the thing, leaves it out or takes it back; the × takes it off the list. A
+double-click on a name changes it: the new picture is called that, and *complete* and *background* go by it. A new search by words replaces what words found;
+clicked things stay. On the command line `--list` only shows what is found, `--pick 1,3` takes some of it.
+
+After a run the new pictures lie side by side in place of the canvas. **Save all…** writes them into a folder as PNG and never over a file that is there;
+**Compose with them** puts the newest version of each into Compose, the background first, because it gives the shape. A new picture opened from there can be
+the next one to take something out of.
+
+A click is ambiguous: a man is also his shirt. The model gives up to three readings, and the biggest is nearly always the whole thing. It is taken unless its
+score is under 0.3. *Whole · Smaller · Smallest* picks another; on the command line they follow in the list.
+
+### How it works
+
+1. [SAM 3](https://github.com/facebookresearch/sam3) finds the things. It runs in `sam3-cli`, artlab's front end to
+   [sam3.cpp](https://github.com/PABannier/sam3.cpp) with a Vulkan backend (`artlab_engines::sam3`). One run reads the picture once and answers all questions.
+2. Things found under two names count once, by how much their masks overlap.
+3. SAM 3's masks have 288 × 288 cells whatever the picture's size, too coarse for an outline. So each thing is cropped and [BEN3](images-for-3d.md#cut-out)
+   draws its outline, down to single hairs. SAM 3 decides what belongs to the thing: where both sides are solid, as with a ball in a dog's mouth, its own
+   line stays, smoothed (`artlab_geo::extract`). Without BEN3 that is so everywhere.
+4. The old background's colour is taken out of the soft rim.
+
+### Complete and background
+
+Both are off by default and drawn by Qwen-Image 2.1's Edit. The studio draws them Fast where the set in use can; on the command line that is `--turbo`.
+
+- **Complete hidden parts** (`--complete`) draws what was covered or cut off, as a second version of each picture. **It is invented.** The first version stays as the picture had it.
+  The model sees the thing on plain grey, enlarged to about one megapixel, with room for what is missing: 0.3 of its longer side, and a whole one where the
+  picture's edge cut it off. It is asked for the whole thing by its name, so a name that says more ("knight in leather armour") gives closer clothes.
+- **Background without them** (`--background`) adds the scene without the things. They are outlined in red and named in the sentence, and the prompt helper describes what lies behind them
+  (or you do, with `--behind "…"`). Only the places of the things and their shadows are taken from the result, in the picture's own tones: the model
+  redraws the whole picture a little greener or harder, which made the new part stand out as a patch.
+
+### Measured
+
+On an RX 9070, with photos of 2.6 to 3.8 thousand pixels:
+
+| | |
+|---|---|
+| Load SAM 3 | 0.6 to 1.1 s |
+| Read a picture | 0.4 to 0.6 s |
+| A name, a click | 0.15 s, 0.01 s |
+| Cut out one thing | about 0.7 s |
+| Complete one, Fast | 13 to 17 s |
+| Background, Fast | about 25 s, with the helper's look |
+
+## Engine
+
+`sd-server` of stable-diffusion.cpp stays loaded between runs and tells artlab its progress, live previews and results over a local port
+(`artlab_engines::sd_server`). It is stopped before any other GPU job and after ten idle minutes. The 3D steps run `sd-cli` once per job instead.
+
+A cancel stops at the end of a step; after eight seconds artlab ends the server.
+
+### Times at about one megapixel
+
+| | Steps | Time |
+|---|---|---|
+| Generate, Standard | 20 | 112 s |
+| Generate, **Fast** (Turbo) | 8 | 30 s |
+| Edit, Standard | 12 | 91–97 s |
+| Edit, Fast | 8 | 47 s |
+| Inpaint | 12 | 91 s |
+| Compose, three pictures | 20 | 132 s |
+| Extend, 1024² to 1824 × 1024 | 20 | 240 s |
+| Generate at 2048² | 20 | 12 min |
+
+These were measured with an earlier build of the engine; most tools are now two to three times as fast. The studio shows an estimate from your own last
+runs.
+
+## Weights
+
+| | Size | Licence |
+|---|---|---|
+| Qwen-Image 2.1: diffusion model, VAE, Qwen3-VL 8B with its vision projector | 14.1 GB | Qwen Research License on the files (Qwen3-VL: Apache-2.0); pictures are not covered |
+| Turbo (optional) | 7.3 GB | the same |
+| TAEQI2.1, sharp live previews (optional) | 31 MB | MIT |
+| SAM 3, for Extract (optional) | 1.8 GB | SAM License: commercial use allowed; bans military, nuclear, espionage and weapons uses |
+
+Turbo is not a lesser picture. For a short sentence it drew a well-lit scene where the base model, with the same seed, drew an almost black one: the base model
+wants long descriptions.
+
+## Alternatives evaluated
+
+| Alternative | Result |
+|---|---|
+| **A process per picture** (`sd-cli`) | works, but loads the model for every try and can't show previews as data |
+| **FLUX.2 klein** | draws and edits for the 3D studio when Qwen-Image is missing; this studio is built around what Qwen-Image can do |
+| **Inpaint with the unchanged picture as reference** | the reference wins and nothing changes |
+| **Inpaint with the mask as a second picture** | twice the time, and it changed everything |
+| **Inpaint with no reference** | a stray half object |
+| **Extend with the greyed frame as reference** | the grey was copied into the picture |
+| **Two-pass 1K to 2K** in Generate | only 22 % faster than drawing at 2K |
+| **Transparency by Qwen-Image** as default | a real alpha channel, but soft edges. BEN3 is the default |
+| **Extract with the prompt helper's boxes** | the names are right, the boxes too loose to cut by |
+| **Extract with SAM 3's masks alone** | steps along the outline, and hair is lost |
+| **Extract with a colour-guided filter** for the outline | tore fur and dark clothes on large photos |
+| **Background by Inpaint** | left the masked shapes white |
+| **Background from a picture with grey holes** | filled one hole well, and turned the other two into grey dogs |
+| **Background with Standard** | a flat green smear on a lawn that Fast filled with grass |
+| **"Remove the fox with a satchel"** | removed the satchel and kept the fox; now only "the fox" is said |
+| **"Remove everything inside the outlines"** | removed the outlines and kept the things: they have to be named |
+| **Complete on a small, tight picture** | a man of 130 × 480 pixels behind others got half a chest: the new parts stopped at the old outline |
+| **Complete with "draw only the missing parts"** of a "cut-out" | no arm and no legs where there was little room, and a purple background that left a halo |
+| **ControlNets, layers** | none exist for Qwen-Image 2.1 |
+
+## Known limits
+
+- Edits through the reference path come back a little over-sharpened. Guidance doesn't change that.
+- Inpaint and Extend have no Fast mode, and Extend no LoRAs.
+- Seamless tiling is a switch of the whole server in sd.cpp, so it isn't offered.
+- Inpaint's masks can't be made by clicking an object; Extract's things can.
+- In a lawn or other fine texture, the emptied background is smoother than what is around it.
+- What a figure wears or carries can be missing: "fox" left out the satchel, "fox with a satchel" brought it.
+- A thing cut in two by something in front of it is one picture with a gap; *complete* closes it.
+- *Complete* redraws the whole thing, so small details of the visible part can change. Of clothes that hardly show, it guesses the rest: a man in armour cut
+  off at the chest got a suit.
+- *Complete* is weaker with Standard than Fast: thin arms and feet cut off, in 35 s instead of 13 to 17.

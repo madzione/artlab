@@ -1,0 +1,13 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index ab3043c..5d1c0a2 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -604,3 +604,8 @@ if(GGML_WEBGPU)
+   target_link_libraries(trellis-webgpu-ops PRIVATE ggml ggml-base ggml-cpu ggml-webgpu)
+   set_target_properties(trellis-webgpu-ops PROPERTIES BUILD_RPATH "${GGML_RPATH}")
+ endif()
++
++# artlab patch: the LATO.2 engine (docs/game-ready.md#triangles-with-lato2) lives in lato2/ and builds on trellis_core.
++if(EXISTS ${CMAKE_SOURCE_DIR}/lato2/CMakeLists.txt)
++  add_subdirectory(lato2)
++endif()

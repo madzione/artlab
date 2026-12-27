@@ -1,0 +1,20 @@
+--- a/src/trellis_cli.cpp
++++ b/src/trellis_cli.cpp
+@@ -549,6 +549,17 @@
+         cond_lap("dual_grid_to_mesh");
+     }
+     printf("      mesh V=%d F=%d\n", mesh.V(), mesh.F());
++    if (const char* dp = std::getenv("PIXAL3D_DUMP_RAW")) {   // artlab: the raw decode before any clean-up (docs/watertight.md)
++        FILE* f = fopen(dp, "wb");
++        if (!f) { fprintf(stderr, "cannot write %s\n", dp); return 1; }
++        const int v = mesh.V(), fc = mesh.F();
++        const bool ok = fwrite(&v, 4, 1, f) == 1
++                     && fwrite(&fc, 4, 1, f) == 1
++                     && fwrite(mesh.verts.data(), 4, mesh.verts.size(), f) == mesh.verts.size()
++                     && fwrite(mesh.faces.data(), 4, mesh.faces.size(), f) == mesh.faces.size();
++        if (fclose(f) != 0 || !ok) { fprintf(stderr, "short write %s\n", dp); return 1; }
++        printf("      [artlab] raw decode -> %s\n", dp); fflush(stdout);
++    }
+     { const int nh = trellis::fill_holes(mesh.verts, mesh.faces, 3e-2f);
+       if (nh) printf("      filled %d small holes -> V=%d F=%d\n", nh, mesh.V(), mesh.F()); }
+     cond_lap("fill_holes");

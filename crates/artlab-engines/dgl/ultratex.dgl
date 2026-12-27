@@ -1,0 +1,89 @@
+# version: 0.0.0
+# artlab's UltraTex pass (docs/textures.md#dropping-the-background, docs/engines-and-packaging.md#patches-to-sdcpp): the six-view normal grid and the reference picture in, the painted
+# grid out, on FLUX.2 [klein] base 9B with one of UltraTex's LoRAs. Adapted from stable-diffusion.cpp's
+# dgl-templates/flux2/flux2-klein-9b-edit.dgl (MIT, commit e368242). The references go in at their own size. With token
+# masks (`SD_TOKEN_MASKS`, read inside the transformer) it follows upstream's inference: the VAE sees one view at a time,
+# and the dropped background becomes a black picture's latent before decoding.
+
+var {
+    model_path = ""
+    text_path = ""
+    vae_path = ""
+    lora_paths = [""]
+    lora_strengths = [1.0]
+    # The grid of world normals (3 × 2 views) and the picture (one view's size), both on white.
+    normals_path = ""
+    reference_path = ""
+    # The kept tokens of the grid as a picture, one pixel a token, white = kept. Read when `dropped`.
+    mask_path = ""
+    output_path = ""
+    # Pixels per view.
+    view = 1024
+    dropped = false
+    # The VAE in 1024² tiles inside each view, for 2048 per view.
+    tiled = false
+    sigma_list = [1.0, 0.0]
+    seed = 42
+}
+
+fn encode_view(cell, picture, view, vae, rng, vae_tiling) {
+    part = tensor::crop(picture, axes = [1, 2], start = [cell.x * view, cell.y * view], size = [view, view])
+    return vae_to_dit_latents(vae, vae_encode(vae, image::to_f32(part, channels = 3), rng = rng, tiling = vae_tiling))
+}
+
+fn decode_view(cell, latent, side, vae, vae_tiling) {
+    part = tensor::crop(latent, axes = [0, 1], start = [cell.x * side, cell.y * side], size = [side, side])
+    return vae_decode(vae, dit_to_vae_latents(vae, part), tiling = vae_tiling)
+}
+
+# Six parts, row by row, as one grid; `axis` is the width's.
+fn join_views(parts, axis) {
+    top = tensor::concat(parts[0:3], axis = axis)
+    bottom = tensor::concat(parts[3:6], axis = axis)
+    return tensor::concat([top, bottom], axis = axis + 1)
+}
+
+fn main() {
+    loras = load_loras(lora_paths)
+    base_model = load_dit(model_path, family = "flux2_klein", attn_type = "flash", params_backend = "cpu")
+    model = apply_loras(base_model, loras, weights = lora_strengths, mode = "merge")
+    text = load_text_encoder(text_path, family = "flux2_klein", params_backend = "cpu")
+    # Direct convolutions, not sd.cpp's own pick by a short probe: the other way needs over 5 GB for one 1024² view and
+    # then runs partly on the CPU (12 s a view, not 0.8).
+    vae = load_vae(vae_path, family = "flux2_klein", conv_direct_mode = "on", params_backend = "cpu")
+    cells = [{x = 0, y = 0}, {x = 1, y = 0}, {x = 2, y = 0}, {x = 0, y = 1}, {x = 1, y = 1}, {x = 2, y = 1}]
+    vae_tiling = tiling(enabled = tiled, tile_size_w = 1024, tile_size_h = 1024)
+
+    encode_rng = make_rng("cuda", seed = seed)
+    normals = image::load(normals_path, channels = 3)
+    reference = image::load(reference_path, channels = 3)
+    normal_latent = if dropped {
+        join_views(map(cells, process = encode_view, picture = normals, view = view, vae = vae, rng = encode_rng, vae_tiling = vae_tiling), axis = 0)
+    } else {
+        vae_to_dit_latents(vae, vae_encode(vae, image::to_f32(normals, channels = 3), rng = encode_rng, tiling = vae_tiling))
+    }
+    reference_latent = encode_view({x = 0, y = 0}, picture = reference, view = view, vae = vae, rng = encode_rng, vae_tiling = vae_tiling)
+
+    condition = encode_prompt(text, "", width = 3 * view, height = 2 * view)
+    predict = predictor(model, condition, ref_latents = [normal_latent, reference_latent], ref_index_mode = "increase")
+    base = tensor::zeros(latent_shape(vae, width = 3 * view, height = 2 * view))
+    rng = make_rng("cuda", seed = seed)
+    sigmas = tensor::vector(sigma_list, dtype = "f32")
+    start = add_noise(predict, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
+    latent = sample(start, sigmas, predict = predict, method = "euler", rng = rng)
+
+    image = if dropped {
+        shape = tensor::shape(latent)
+        kept = tensor::reshape(image::to_f32(image::load(mask_path, channels = 1)), [shape[0], shape[1], 1, 1])
+        black = image::to_f32(tensor::zeros([3, view, view], dtype = "u8"), channels = 3)
+        black_latent = vae_to_dit_latents(vae, vae_encode(vae, black, rng = encode_rng, tiling = vae_tiling))
+        background = join_views([black_latent, black_latent, black_latent, black_latent, black_latent, black_latent], axis = 0)
+        filled = tensor::lerp(background, latent, kept)
+        side = math::floor(shape[1] / 2)
+        join_views(map(cells, process = decode_view, latent = filled, side = side, vae = vae, vae_tiling = vae_tiling), axis = 1)
+    } else {
+        vae_decode(vae, dit_to_vae_latents(vae, latent), tiling = vae_tiling)
+    }
+    saved = image::save(output_path, image)
+    return {output_path = saved}
+}

@@ -1,0 +1,55 @@
+# version: 0.0.0
+# artlab's Quick upscale (docs/video-studio.md#quick-upscale): RelayVSR ×2 on a finished clip.
+# Adapted from stable-diffusion.cpp's dgl-templates/relay_vsr/relayvsr-x2-video-upscale.dgl (MIT, commit e368242). Two
+# changes: every keyframe is sampled once and shared by the stretches on both sides of it (upstream samples it again
+# for each window, with other noise, and the picture jumps where windows meet); and the stretches are read and written
+# one by one, so a long clip never has to fit one tensor.
+
+var {
+    dit_path = ""
+    vae_path = ""
+    # The keyframes as one clip (every 15th frame and the last), and the stretches between them, each from its first
+    # keyframe to its last.
+    keyframes_path = ""
+    stretch_paths = [""]
+    # 0, 1, 2, … one per stretch.
+    stretches = [0]
+    # The first keyframe of every group sampled together.
+    groups = [0]
+    group_size = 8
+    # Holds %05d: one clip per stretch, in order.
+    output_path = ""
+    seed = 42
+}
+
+fn clip_frames(path) {
+    clip = video::load(path, fps_num = 24, fps_den = 1, audio = false)
+    return clip.video.frames
+}
+
+fn sample_group(first, keyframes, group_size, dit, rng) {
+    last = math::min(first + group_size, tensor::shape(keyframes)[3])
+    frames = keyframes[:, :, :, first:last]
+    positive = { crossattn = relayvsr::positive_embedding(dit), lq_frames = frames }
+    noise = tensor::randn_like(tensor::zeros(relayvsr::latent_shape(dit, frames)), rng = rng)
+    predict = predictor(dit, positive)
+    return sample(noise, tensor::vector([1.0, 0.0]), predict = predict, method = "euler", rng = rng)
+}
+
+fn upscale_stretch(key, paths, latent, flash, output_path) {
+    frames = clip_frames(paths[key])
+    count = tensor::shape(frames)[3]
+    pixels = relayvsr::decode(flash, latent[:, :, key:key + 2], frames, keyframe_indices = tensor::vector([0, count - 1], dtype = "i64"))
+    return video::save(output_path, {frames = pixels, fps_num = 24, fps_den = 1}, quality = 97)
+}
+
+fn main() {
+    dit = load_dit(dit_path)
+    flash = load_vae(vae_path)
+    rng = make_rng("cuda", seed = seed)
+    keyframes = clip_frames(keyframes_path)
+    latents = map(groups, process = sample_group, keyframes = keyframes, group_size = group_size, dit = dit, rng = rng)
+    latent = tensor::concat(latents, axis = 2)
+    saved = map(stretches, process = upscale_stretch, paths = stretch_paths, latent = latent, flash = flash, output_path = output_path)
+    return {saved = saved}
+}

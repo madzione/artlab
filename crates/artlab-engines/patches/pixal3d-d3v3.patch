@@ -1,0 +1,13 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index ab3043c..7e0c1d2 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -604,3 +604,8 @@ if(GGML_WEBGPU)
+   target_link_libraries(trellis-webgpu-ops PRIVATE ggml ggml-base ggml-cpu ggml-webgpu)
+   set_target_properties(trellis-webgpu-ops PROPERTIES BUILD_RPATH "${GGML_RPATH}")
+ endif()
++
++# artlab patch: the d3v3 engine (VecShape + Direct3D-V3, docs/model-and-refine.md#vecshape--direct3d-v3) lives in d3v3/ and builds on trellis_core.
++if(EXISTS ${CMAKE_SOURCE_DIR}/d3v3/CMakeLists.txt)
++  add_subdirectory(d3v3)
++endif()

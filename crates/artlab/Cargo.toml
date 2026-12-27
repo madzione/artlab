@@ -1,0 +1,24 @@
+[package]
+name = "artlab"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+default-run = "artlab"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+artlab-core = { workspace = true }
+artlab-pipeline = { workspace = true }
+artlab-geo = { workspace = true }
+serde_json = { workspace = true }
+artlab-app = { workspace = true, optional = true }
+
+# Asks for the password of hidden assets without showing it (docs/hidden-assets.md#encryption).
+rpassword = "7"
+
+[features]
+default = ["gui"]
+gui = ["dep:artlab-app"]

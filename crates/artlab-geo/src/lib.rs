@@ -1,0 +1,35 @@
+//! Geometry and picture helpers that don't need a GPU: GLB editing, frame fixes, matte checks.
+
+pub mod bake;
+pub mod body_map;
+pub mod bone_names;
+pub mod brush;
+pub mod cleanup;
+pub mod clearance;
+pub mod export;
+pub mod extract;
+pub mod frame;
+pub mod gameready;
+pub mod glb;
+pub mod hero;
+pub mod lato;
+pub mod marks;
+pub mod matte;
+pub mod mesh;
+pub mod motion;
+pub mod picture;
+pub mod picture_fit;
+pub mod pixel_match;
+pub mod refine;
+pub mod remesh;
+pub mod retarget;
+pub mod rig;
+pub mod sheet;
+pub mod spot_fix;
+pub mod studio;
+pub mod textures;
+pub mod ultratex;
+pub mod unimate;
+pub mod variants;
+pub mod view_align;
+pub mod views;
