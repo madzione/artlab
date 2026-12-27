@@ -30,11 +30,13 @@ pub use artlab_engines::audiocpp::{LANGUAGES as MUSIC_LANGUAGES, Sampler as Musi
 pub use artlab_engines::catalog::{self, human_bytes};
 pub use artlab_engines::catalog::{ENGINES_GONE, Kind as ComponentKind};
 pub use artlab_engines::disk;
+pub use artlab_engines::film::{FilmCodec, FilmQuality};
 pub use artlab_engines::sd_server::Lora;
 pub use artlab_engines::ultratex::VIEW_SIZES as TEXTURE_VIEW_SIZES;
 pub use artlab_engines::video::ffmpeg::{FinishSpec as FinishVideo, Probe as VideoProbe, Soundtrack, probe as probe_video};
 pub use artlab_geo::studio::Margins;
 pub use steps::extract::{self, Click, ExtractJob, FindJob, Finds, Look, Thing};
+pub use steps::films::{self, RenderFilm};
 pub use steps::image_studio::{self, ImageJob, ImageTool, Studio, Transparency};
 pub use steps::music::{self, FinishMusic, MusicJob};
 pub use steps::records::{self, FileKind, Level, SaveRecord};
@@ -372,6 +374,12 @@ enum GpuTask {
         asset: AssetId,
         job: Box<VideoJob>,
     },
+    FilmShot {
+        id: TaskId,
+        film: AssetId,
+        clip_id: String,
+        asset: AssetId,
+    },
     /// Stop the Image studio's sd-server (its log lies in the encrypted folder, docs/hidden-assets.md#encryption).
     StopServer,
 }
@@ -515,6 +523,7 @@ impl Runner {
                     GpuTask::Extract { id, job, hide } => run_extract(&s, &mut studio, id, &job, hide).await,
                     GpuTask::Music { id, asset, job } => run_music(&s, &mut blend, id, &asset, &job).await,
                     GpuTask::Video { id, asset, job } => run_video(&s, id, &asset, &job).await,
+                    GpuTask::FilmShot { id, film, clip_id, asset } => run_film_shot(&s, id, &film, &clip_id, &asset).await,
                     // It was stopped above, or is here: its log lies in the encrypted folder.
                     GpuTask::StopServer => studio.stop().await,
                 }
@@ -985,6 +994,82 @@ impl Runner {
         Ok((asset, id))
     }
 
+    /// Generate (or make a new take of) a story shot on a film (docs/video-studio.md#films) on the GPU queue.
+    /// Creates the shot's own `Want::Video` asset if it is still planned, links it back into the film, and resolves
+    /// chained anchor frames (`PrevLast`/`NextFirst`) when the task actually starts so sequential queued shots chain cleanly.
+    pub fn film_shot(&self, film_id: &str, clip_id: &str) -> Result<(Asset, TaskId)> {
+        let lib = self.library();
+        let film = lib.load(film_id)?;
+        let info = film.film.as_ref().context("not a film")?;
+        let clip = info.clips.iter().find(|c| c.id == clip_id).context("shot not found on film")?.clone();
+        let existing = clip.asset.as_deref().and_then(|id| lib.load(id).ok()).filter(|a| a.want == Want::Video);
+        let mut asset = match existing {
+            Some(a) => a,
+            None => {
+                let desc = if clip.prompt.trim().is_empty() { clip.name.clone() } else { clip.prompt.trim().chars().take(400).collect() };
+                let mut a = lib.create(Have::Idea, Want::Video, &desc, &desc, 0, vec![Step::Video])?;
+                if !clip.name.trim().is_empty() {
+                    lib.rename(&mut a, &clip.name)?;
+                }
+                lib.change_film(film_id, |f| {
+                    if let Some(c) = f.clips.iter_mut().find(|c| c.id == clip_id) {
+                        c.asset = Some(a.id.clone());
+                        c.version = None;
+                    }
+                    Ok(())
+                })?;
+                a
+            }
+        };
+        lib.set_step(&mut asset, Step::Video, StepState::Queued, None, None)?;
+        let id = self.new_id();
+        let inputs = steps::films::input_files(&lib, &film);
+        self.shared.begin(id, format!("{film_id} {clip_id} {} {inputs:?}", asset.id));
+        let label = match clip.gen_mode {
+            artlab_core::films::ShotGenMode::References => "Film shot (References)",
+            artlab_core::films::ShotGenMode::Continue => "Continuing film shot",
+            artlab_core::films::ShotGenMode::Frames => "Film shot (Frames)",
+            artlab_core::films::ShotGenMode::Text => "Film shot",
+        };
+        self.shared.emit(id, label, Some(&asset.id), Some(Step::Video), EventKind::Queued);
+        self.enqueue_gpu(
+            id,
+            label,
+            Some(&asset.id),
+            Some(Step::Video),
+            GpuTask::FilmShot { id, film: film_id.to_string(), clip_id: clip_id.to_string(), asset: asset.id.clone() },
+        )?;
+        Ok((asset, id))
+    }
+
+    /// Composite and render a film's video and audio tracks into a final video file beside the GPU queue.
+    pub fn render_film(&self, film_id: &str, spec: RenderFilm) -> Result<TaskId> {
+        let lib = self.library();
+        let film = lib.load(film_id)?;
+        let inputs = steps::films::input_files(&lib, &film);
+        let id = self.new_id();
+        self.shared.begin(id, format!("{film_id} {spec:?} {inputs:?}"));
+        let cancel = self.shared.token(id);
+        let (s, film_id) = (self.shared.clone(), film_id.to_string());
+        s.emit(id, RENDERING_FILM, Some(&film_id), Some(Step::Video), EventKind::Started);
+        self.rt.spawn(async move {
+            let lib = s.library_for(id);
+            let mut on = |p: Progress| s.emit(id, RENDERING_FILM, Some(&film_id), Some(Step::Video), EventKind::Progress(p));
+            let kind = match steps::films::render(&lib, &film_id, &spec, &mut on, &cancel).await {
+                Ok(_) => EventKind::StepDone(Step::Video),
+                Err(e) if e.downcast_ref::<Cancelled>().is_some() => EventKind::Cancelled,
+                Err(e) => EventKind::Failed(format!("{e:#}")),
+            };
+            let ok = matches!(kind, EventKind::StepDone(_));
+            s.emit(id, RENDERING_FILM, Some(&film_id), Some(Step::Video), kind);
+            if ok {
+                s.emit(id, RENDERING_FILM, Some(&film_id), Some(Step::Video), EventKind::Finished);
+            }
+            s.forget(id);
+        });
+        Ok(id)
+    }
+
     /// Bring in a video file of the person's own as a new video asset (docs/video-studio.md), converted beside the GPU queue.
     /// Refused at once when it isn't a video. Returns the asset and the task.
     pub fn import_video(&self, src: &Path) -> Result<(Asset, TaskId)> {
@@ -1294,6 +1379,61 @@ async fn run_video(s: &Shared, id: TaskId, asset_id: &str, job: &VideoJob) {
         s.emit(id, label, Some(asset_id), step, EventKind::Finished);
     }
     s.forget(id);
+}
+
+/// What rendering a film is called.
+pub const RENDERING_FILM: &str = "Rendering the film";
+
+async fn run_film_shot(s: &Shared, id: TaskId, film_id: &str, clip_id: &str, asset_id: &str) {
+    let lib = s.library_for(id);
+    let work_dir = steps::films::unique_work_dir(&lib, film_id, "shot");
+    let prep = {
+        let lib_c = lib.clone();
+        let film_c = film_id.to_string();
+        let clip_c = clip_id.to_string();
+        let work_c = work_dir.clone();
+        tokio::task::spawn_blocking(move || -> Result<VideoJob> {
+            std::fs::create_dir_all(&work_c)?;
+            let film = lib_c.load(&film_c)?;
+            steps::films::prepare_shot_job(&lib_c, &film, &clip_c, &work_c)
+        })
+        .await
+    };
+    let _guard = steps::WorkDirGuard(work_dir);
+    let job = match prep {
+        Ok(Ok(job)) => job,
+        Ok(Err(e)) => {
+            if let Ok(mut a) = lib.load(asset_id) {
+                let has = a.current(Step::Video).is_some();
+                lib.set_step(&mut a, Step::Video, if has { StepState::Done } else { StepState::Failed(format!("{e:#}")) }, None, None).ok();
+            }
+            s.emit(id, "Film shot", Some(asset_id), Some(Step::Video), EventKind::Failed(format!("{e:#}")));
+            s.forget(id);
+            return;
+        }
+        Err(e) => {
+            s.emit(id, "Film shot", Some(asset_id), Some(Step::Video), EventKind::Failed(format!("{e:#}")));
+            s.forget(id);
+            return;
+        }
+    };
+    run_video(s, id, asset_id, &job).await;
+    // Update the film clip's duration to match the freshly generated video if available.
+    if let Ok(a) = lib.load(asset_id)
+        && let Some(rel) = a.current(Step::Video)
+    {
+        let p = lib.abs(&a, rel);
+        if let Ok(Ok(probe)) = tokio::task::spawn_blocking(move || artlab_engines::video::ffmpeg::probe(&p)).await
+            && probe.seconds > 0.2
+        {
+            let _ = lib.change_film(film_id, |f| {
+                if let Some(c) = f.clips.iter_mut().find(|c| c.id == clip_id) {
+                    c.duration = (probe.seconds * 10.0).round() / 10.0;
+                }
+                Ok(())
+            });
+        }
+    }
 }
 
 /// What saving a record is called.

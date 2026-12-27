@@ -248,6 +248,25 @@ impl Library {
             }
             ids.extend(r.song_ids().filter(|s| !stay.contains(*s) && self.load(s).is_ok()).map(String::from));
         }
+        if let Some(f) = &a.film {
+            let mut stay: HashSet<AssetId> = HashSet::new();
+            if hidden {
+                for other in self.list().iter().filter(|o| o.id != a.id && !o.hidden) {
+                    if let Some(of) = &other.film {
+                        stay.extend(of.asset_ids());
+                    }
+                }
+            }
+            for cid in f.asset_ids() {
+                if !stay.contains(&cid)
+                    && let Ok(ca) = self.load(&cid)
+                    && ca.want == Want::Video
+                    && !ids.contains(&cid)
+                {
+                    ids.push(cid);
+                }
+            }
+        }
         for id in &ids {
             self.set_hidden(id, hidden)?;
         }

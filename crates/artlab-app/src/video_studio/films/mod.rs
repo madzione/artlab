@@ -1,0 +1,1167 @@
+//! Video › Films (docs/video-studio.md#films): longer, cohesive multi-shot films with shared look,
+//! pinned `@references` (cast, places, voices), start/end frame chaining, multi-track video & audio control,
+//! and final video rendering.
+
+mod audio;
+mod panel;
+mod render_modal;
+mod timeline;
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use artlab_core::films::{ClipAudioMode, ClipKind, FilmInfo, FilmRefKind, FrameSource, ShotGenMode, TrackKind};
+use artlab_core::plan::{Step, Want};
+use artlab_core::{Asset, AssetId};
+use artlab_pipeline::{RenderFilm, TaskId};
+use bevy_egui::egui;
+use egui::{Margin, Rect, RichText, Sense, Stroke, vec2};
+
+use super::VideoPanel;
+use crate::state::Studio;
+use crate::theme::{self, ACCENT, CARD, CARD_HI, LINE, PANEL, TEXT, TEXT3, icon};
+use crate::ui::{thumb, truncate};
+
+pub(crate) use panel::show as left_panel;
+pub(crate) use render_modal::{file_picked as render_file_picked, open as open_render, window as render_window};
+pub(crate) use timeline::show as stage;
+
+/// Which tab is active in the Films left panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FilmTab {
+    #[default]
+    Shot,
+    Film,
+}
+
+/// Which Gallery picker dialog is open inside Films.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FilmPick {
+    /// Pick a picture for the selected shot's Start (`true`) or End (`false`) frame.
+    Frame { clip_id: String, start: bool },
+    /// Pick a picture, video or audio clip to pin into the film's `@cast` references.
+    CastRef,
+    /// Pick a clip (video, picture, music) to add to a track.
+    TrackClip(String),
+}
+
+pub struct FilmsState {
+    /// The open film asset id (None: creating a new film).
+    pub open: Option<AssetId>,
+    pub tab: FilmTab,
+    /// Working editable copy of the open film's title and `FilmInfo`.
+    pub title: String,
+    pub info: FilmInfo,
+    /// Last saved title & info so edits auto-save after a short pause without spamming disk.
+    disk_title: String,
+    disk_info: FilmInfo,
+    seen_title: String,
+    seen_info: FilmInfo,
+    typed: Option<Instant>,
+    /// Selected clip id on the timeline.
+    pub selected_clip: Option<String>,
+    /// Current film timeline playhead in seconds.
+    pub playhead: f64,
+    /// Whether the film preview is playing forward across shots.
+    pub playing: bool,
+    pub play_anchor: Option<(Instant, f64)>,
+    pub looping: bool,
+    /// Master preview playback volume (0.0..=1.0).
+    pub volume: f32,
+    prev_volume: f32,
+    audio: audio::FilmAudio,
+    /// Pixels per second along the multi-track timeline.
+    pub px_per_sec: f32,
+    /// Horizontal scroll offset of the timeline lanes.
+    pub scroll_x: f32,
+    /// Collapsible "Join transition & clip audio" section in the Shot tab.
+    pub mix_open: bool,
+    /// Active drag interaction on the timeline: `(clip_id, mode, start_pointer_x, orig_start, orig_dur)`.
+    pub drag: Option<(String, DragKind, f32, f64, f64)>,
+    /// Active Gallery picker modal inside Films.
+    pub picking: Option<FilmPick>,
+    /// Track currently being renamed inline: `(track_id, draft_name)`.
+    pub renaming_track: Option<(String, String)>,
+    /// New film title draft when creating a film from the inline bar.
+    pub new_title: String,
+    /// Render modal state.
+    pub render: RenderFilm,
+    pub render_open: bool,
+    pub render_task: Option<TaskId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DragKind {
+    Move,
+    TrimLeft,
+    TrimRight,
+}
+
+impl FilmsState {
+    pub fn new() -> Self {
+        Self {
+            open: None,
+            tab: FilmTab::Shot,
+            title: String::new(),
+            info: FilmInfo::default(),
+            disk_title: String::new(),
+            disk_info: FilmInfo::default(),
+            seen_title: String::new(),
+            seen_info: FilmInfo::default(),
+            typed: None,
+            selected_clip: None,
+            playhead: 0.0,
+            playing: false,
+            play_anchor: None,
+            looping: false,
+            volume: 1.0,
+            prev_volume: 1.0,
+            audio: audio::FilmAudio::new(),
+            px_per_sec: 34.0,
+            scroll_x: 0.0,
+            mix_open: false,
+            drag: None,
+            picking: None,
+            renaming_track: None,
+            new_title: String::new(),
+            render: RenderFilm::default(),
+            render_open: false,
+            render_task: None,
+        }
+    }
+
+    pub fn stop_playback(&mut self) {
+        self.playing = false;
+        self.play_anchor = None;
+        self.audio.pause();
+    }
+
+    pub fn set_volume(&mut self, v: f32) {
+        let v = v.clamp(0.0, 1.0);
+        if v > 0.001 {
+            self.prev_volume = v;
+        }
+        self.volume = v;
+        self.audio.set_volume(v);
+    }
+
+    pub fn toggle_mute(&mut self) {
+        if self.volume > 0.001 {
+            self.prev_volume = self.volume;
+            self.set_volume(0.0);
+        } else {
+            let restore = if self.prev_volume > 0.001 { self.prev_volume } else { 1.0 };
+            self.set_volume(restore);
+        }
+    }
+
+    pub fn set_loop(&mut self, on: bool) {
+        self.looping = on;
+        self.audio.set_loop(on);
+    }
+
+    pub fn audio_error(&self) -> Option<String> {
+        self.audio.state().error
+    }
+
+    /// Advance playhead while playing (driven by the live audio clock when available, falling back to wall clock).
+    pub fn tick_playback(&mut self, ctx: &egui::Context) {
+        if !self.playing {
+            return;
+        }
+        let dur = self.info.duration().max(0.5);
+        let st = self.audio.state();
+        if st.driving && st.ack_gen == st.want_gen {
+            if !st.playing && !self.looping && st.pos >= dur - 0.05 {
+                self.playhead = dur;
+                self.stop_playback();
+                return;
+            }
+            self.playhead = st.pos.clamp(0.0, dur);
+            self.play_anchor = Some((Instant::now(), self.playhead));
+            ctx.request_repaint_after(Duration::from_millis(16));
+            return;
+        }
+        let Some((t0, from)) = self.play_anchor else {
+            self.play_anchor = Some((Instant::now(), self.playhead));
+            return;
+        };
+        let next = from + t0.elapsed().as_secs_f64();
+        if next >= dur {
+            if self.looping {
+                self.playhead = 0.0;
+                self.play_anchor = Some((Instant::now(), 0.0));
+            } else {
+                self.playhead = dur;
+                self.stop_playback();
+            }
+        } else {
+            self.playhead = next;
+            ctx.request_repaint_after(Duration::from_millis(20));
+        }
+    }
+
+    pub fn toggle_play(&mut self) {
+        if self.playing {
+            self.stop_playback();
+        } else {
+            let dur = self.info.duration();
+            if dur <= 0.05 {
+                return;
+            }
+            if self.playhead >= dur - 0.05 {
+                self.playhead = 0.0;
+            }
+            self.playing = true;
+            self.play_anchor = Some((Instant::now(), self.playhead));
+            self.audio.play_from(self.playhead, self.looping);
+        }
+    }
+
+    pub fn seek(&mut self, t: f64) {
+        let dur = self.info.duration().max(0.0);
+        self.playhead = t.clamp(0.0, dur);
+        if self.playing {
+            self.play_anchor = Some((Instant::now(), self.playhead));
+        }
+        self.audio.seek(self.playhead);
+    }
+}
+
+/// All film assets in sight (`Studio::assets`), newest first.
+pub(crate) fn all(studio: &Studio) -> impl Iterator<Item = &Asset> {
+    studio.assets.iter().filter(|a| a.want == Want::Film)
+}
+
+/// The currently open film asset, if any.
+pub(crate) fn open(studio: &Studio) -> Option<Asset> {
+    let id = studio.video.films.open.as_ref()?;
+    studio.assets.iter().find(|a| &a.id == id && a.want == Want::Film).cloned()
+}
+
+/// Summary line for a film card in the Gallery: "5 shots · 0:25.0".
+pub(crate) fn film_line(info: &FilmInfo) -> String {
+    let n = info.story_shot_indices().len();
+    let dur = info.duration();
+    if dur > 0.0 {
+        format!("{n} shot{} · {}", if n == 1 { "" } else { "s" }, clock(dur))
+    } else {
+        format!("{n} shot{}", if n == 1 { "" } else { "s" })
+    }
+}
+
+/// Hover tooltip for a film card in the Gallery.
+pub(crate) fn film_told(a: &Asset) -> String {
+    let Some(f) = &a.film else { return a.name.clone() };
+    let mut s = format!("{}\n{} · {} · {} fps", a.name, film_line(f), f.shape, f.fps);
+    if !f.look.trim().is_empty() {
+        s.push_str(&format!("\n{}", truncate(f.look.trim(), 120)));
+    }
+    s
+}
+
+/// Poster image for a film card (its rendered video poster, or its first ready shot's poster).
+pub(crate) fn poster_of(studio: &Studio, a: &Asset) -> Option<PathBuf> {
+    let lib = studio.runner.library();
+    if let Some(rel) = a.current(Step::Video) {
+        let p = super::poster(&lib.abs(a, rel));
+        if p.is_some() {
+            return p;
+        }
+    }
+    let f = a.film.as_ref()?;
+    for idx in f.story_shot_indices() {
+        if let Some(p) = clip_file(studio, &f.clips[idx])
+            && let Some(poster) = super::poster(&p)
+        {
+            return Some(poster);
+        }
+    }
+    None
+}
+
+/// Resolve a clip's media file using only `Studio::assets` (no per-frame `Library::load`).
+pub(crate) fn clip_file(studio: &Studio, clip: &artlab_core::films::FilmClip) -> Option<PathBuf> {
+    if let Some(id) = &clip.asset
+        && let Some(a) = studio.assets.iter().find(|a| &a.id == id)
+    {
+        let step = match clip.kind {
+            ClipKind::Shot => Step::Video,
+            ClipKind::Picture => Step::Picture,
+            ClipKind::Music => Step::Music,
+            ClipKind::Audio => {
+                if a.step(Step::Music).is_some() {
+                    Step::Music
+                } else {
+                    Step::Video
+                }
+            }
+            ClipKind::Title => return None,
+        };
+        if let Some(rec) = a.step(step) {
+            let idx = clip.version.or(rec.current);
+            if let Some(rel) = idx.and_then(|i| rec.versions.get(i)) {
+                return Some(studio.runner.library().abs(a, rel));
+            }
+        }
+    }
+    clip.file.clone()
+}
+
+/// Sync the live multi-track audio mixer with the open film's current video/audio clips and track mix state.
+/// Reads only `Studio::assets` and `FilmsState::info` (zero blocking I/O on the UI thread).
+pub(crate) fn sync_audio(studio: &mut Studio) {
+    let plan = build_audio_plan(studio);
+    let dur = studio.video.films.info.duration();
+    studio.video.films.audio.set_plan(plan, dur);
+}
+
+fn build_audio_plan(studio: &Studio) -> Vec<audio::AudioClipSpec> {
+    let info = &studio.video.films.info;
+    let mut out = Vec::new();
+
+    // Embedded audio from visible video shots whose audio mode is Keep.
+    for tr in info.tracks.iter().filter(|t| t.kind == TrackKind::Video && t.visible) {
+        for clip in info.clips.iter().filter(|c| c.track_id == tr.id) {
+            if clip.kind != ClipKind::Shot || clip.is_planned() || clip.audio_mode != ClipAudioMode::Keep || clip.volume <= 0.005 {
+                continue;
+            }
+            let Some(path) = clip_file(studio, clip) else { continue };
+            out.push(audio::AudioClipSpec {
+                path,
+                start: clip.start,
+                duration: clip.duration,
+                trim_in: clip.trim_in,
+                volume: clip.volume.clamp(0.0, 2.0),
+                fade_in: clip.fade_in,
+                fade_out: clip.fade_out,
+                pan: clip.pan,
+                looped: false,
+                duck: false,
+                is_voice: true,
+            });
+        }
+    }
+
+    // Active audio tracks (A1–A3 and any added audio tracks), respecting Mute & Solo.
+    for tr in info.tracks.iter().filter(|t| t.kind == TrackKind::Audio && info.audio_track_active(&t.id)) {
+        for clip in info.clips.iter().filter(|c| c.track_id == tr.id) {
+            let eff_vol = (clip.volume * tr.volume).clamp(0.0, 2.0);
+            if eff_vol <= 0.005 {
+                continue;
+            }
+            let Some(path) = clip_file(studio, clip) else { continue };
+            let is_voice = !clip.duck && (tr.code == "A1" || clip.kind == ClipKind::Audio);
+            out.push(audio::AudioClipSpec {
+                path,
+                start: clip.start,
+                duration: clip.duration,
+                trim_in: clip.trim_in,
+                volume: eff_vol,
+                fade_in: clip.fade_in,
+                fade_out: clip.fade_out,
+                pan: clip.pan,
+                looped: clip.looped,
+                duck: clip.duck,
+                is_voice,
+            });
+        }
+    }
+
+    out
+}
+
+/// Open `film_id` in Video › Films.
+pub(crate) fn show_film(studio: &mut Studio, film_id: &str) {
+    keep(studio);
+    studio.video.tool = VideoPanel::Films;
+    let Some(a) = studio.assets.iter().find(|a| a.id == film_id && a.want == Want::Film).cloned() else {
+        return;
+    };
+    load_into_state(&mut studio.video.films, &a);
+}
+
+fn load_into_state(fs: &mut FilmsState, a: &Asset) {
+    let info = a.film.clone().unwrap_or_default();
+    fs.stop_playback();
+    fs.audio.stop();
+    fs.open = Some(a.id.clone());
+    fs.title = a.name.clone();
+    fs.info = info.clone();
+    fs.disk_title = a.name.clone();
+    fs.disk_info = info.clone();
+    fs.seen_title = a.name.clone();
+    fs.seen_info = info;
+    fs.typed = None;
+    fs.playhead = 0.0;
+    fs.selected_clip = fs.info.story_shot_indices().first().map(|&i| fs.info.clips[i].id.clone());
+}
+
+/// Ensure a film is loaded when entering Films if one exists, and sync any external changes (e.g. a shot finishing).
+pub(crate) fn sync(studio: &mut Studio) {
+    let open_id = studio.video.films.open.clone();
+    if let Some(id) = open_id {
+        if let Some(a) = studio.assets.iter().find(|a| a.id == id && a.want == Want::Film).cloned() {
+            let on_disk = a.film.clone().unwrap_or_default();
+            let fs = &mut studio.video.films;
+            // If disk changed externally (e.g. pipeline linked a newly generated video asset or updated duration), merge cleanly.
+            if on_disk != fs.disk_info && fs.info == fs.disk_info {
+                fs.info = on_disk.clone();
+                fs.disk_info = on_disk.clone();
+                fs.seen_info = on_disk;
+            }
+            if a.name != fs.disk_title && fs.title == fs.disk_title {
+                fs.title = a.name.clone();
+                fs.disk_title = a.name.clone();
+                fs.seen_title = a.name;
+            }
+        } else {
+            studio.video.films.open = None;
+        }
+    }
+    if studio.video.films.open.is_none() {
+        let first = all(studio).next().cloned();
+        if let Some(first) = first {
+            load_into_state(&mut studio.video.films, &first);
+        }
+    }
+}
+
+/// Auto-save edits to disk after a brief pause (or immediately via [`keep`]).
+pub(crate) fn maybe_save(studio: &mut Studio, ctx: &egui::Context) {
+    let fs = &mut studio.video.films;
+    if fs.open.is_none() {
+        return;
+    }
+    if fs.title != fs.seen_title || fs.info != fs.seen_info {
+        fs.seen_title = fs.title.clone();
+        fs.seen_info = fs.info.clone();
+        fs.typed = Some(Instant::now());
+    }
+    let typing = ctx.memory(|m| m.focused().is_some());
+    let ready = fs.typed.is_some_and(|t| t.elapsed() >= Duration::from_millis(if typing { 700 } else { 150 }));
+    if ready {
+        keep(studio);
+    }
+}
+
+/// Persist any pending film edits to disk right away.
+pub(crate) fn keep(studio: &mut Studio) {
+    let Some(id) = studio.video.films.open.clone() else { return };
+    let title = studio.video.films.title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let info = studio.video.films.info.clone();
+    if title == studio.video.films.disk_title && info == studio.video.films.disk_info {
+        studio.video.films.typed = None;
+        return;
+    }
+    let lib = studio.runner.library();
+    if !title.is_empty() && title != studio.video.films.disk_title {
+        if let Ok(mut a) = lib.load(&id) {
+            let _ = lib.rename(&mut a, &title);
+        }
+        studio.video.films.disk_title = title.clone();
+        studio.video.films.seen_title = title;
+    }
+    if info != studio.video.films.disk_info {
+        match lib.change_film(&id, |f| {
+            *f = info.clone();
+            Ok(())
+        }) {
+            Ok(_) => {
+                studio.video.films.disk_info = info.clone();
+                studio.video.films.seen_info = info;
+            }
+            Err(e) => studio.toast(format!("Couldn't save film: {e:#}"), true),
+        }
+    }
+    studio.video.films.typed = None;
+    studio.refresh_assets();
+}
+
+/// Create a brand-new film with one initial planned shot and open it.
+pub(crate) fn create_new(studio: &mut Studio, title: &str) {
+    keep(studio);
+    let title = if title.trim().is_empty() { format!("Untitled film {}", all(studio).count() + 1) } else { title.trim().to_string() };
+    let mut info = FilmInfo::default();
+    info.add_planned_shot(ShotGenMode::Text, Some("Opening shot"), "", 5.0);
+    match studio.runner.library().create_film(&title, info) {
+        Ok(a) => {
+            studio.refresh_assets();
+            show_film(studio, &a.id);
+            studio.toast(format!("Created film \"{}\"", a.name), false);
+        }
+        Err(e) => studio.toast(format!("Couldn't create film: {e:#}"), true),
+    }
+}
+
+/// Remove a clip (story shot, overlay, title, or audio clip) from the open film's timeline and persist immediately.
+pub(crate) fn remove_clip(studio: &mut Studio, clip_id: &str) {
+    let Some(idx) = studio.video.films.info.clips.iter().position(|c| c.id == clip_id) else {
+        return;
+    };
+    let removed = studio.video.films.info.clips.remove(idx);
+    // If a V1 story shot was removed, close the gap for following story shots so the chain stays contiguous.
+    let is_story = studio.video.films.info.tracks.iter().any(|t| t.id == removed.track_id && t.story);
+    if is_story {
+        let gap = removed.duration.max(0.0);
+        for c in studio.video.films.info.clips.iter_mut().filter(|c| c.track_id == removed.track_id && c.start >= removed.end() - 0.05) {
+            c.start = ((c.start - gap).max(0.0) * 10.0).round() / 10.0;
+        }
+    }
+    if studio.video.films.selected_clip.as_deref() == Some(clip_id) {
+        studio.video.films.selected_clip = studio
+            .video
+            .films
+            .info
+            .story_shot_indices()
+            .first()
+            .map(|&i| studio.video.films.info.clips[i].id.clone())
+            .or_else(|| studio.video.films.info.clips.first().map(|c| c.id.clone()));
+    }
+    let dur = studio.video.films.info.duration();
+    if studio.video.films.playhead > dur {
+        studio.video.films.seek(dur);
+    }
+    keep(studio);
+    studio.toast(format!("Removed \"{}\" from timeline", removed.name), false);
+}
+
+/// Queue generation for one shot on the open film.
+pub(crate) fn generate_shot(studio: &mut Studio, clip_id: &str) {
+    keep(studio);
+    let Some(film_id) = studio.video.films.open.clone() else { return };
+    match studio.runner.film_shot(&film_id, clip_id) {
+        Ok((asset, _)) => {
+            studio.refresh_assets();
+            studio.toast(format!("Queued \"{}\"", asset.name), false);
+        }
+        Err(e) => studio.toast(format!("{e:#}"), true),
+    }
+}
+
+/// Queue generation for all planned shots on the open film in sequence.
+pub(crate) fn generate_all_planned(studio: &mut Studio) {
+    keep(studio);
+    let Some(film_id) = studio.video.films.open.clone() else { return };
+    let planned_ids: Vec<String> = studio
+        .video
+        .films
+        .info
+        .story_shot_indices()
+        .into_iter()
+        .filter_map(|i| {
+            let c = &studio.video.films.info.clips[i];
+            c.is_planned().then(|| c.id.clone())
+        })
+        .collect();
+    if planned_ids.is_empty() {
+        return;
+    }
+    let mut queued = 0usize;
+    for cid in planned_ids {
+        match studio.runner.film_shot(&film_id, &cid) {
+            Ok(_) => queued += 1,
+            Err(e) => {
+                studio.toast(format!("Stopped queueing shots: {e:#}"), true);
+                break;
+            }
+        }
+    }
+    studio.refresh_assets();
+    if queued > 0 {
+        studio.toast(format!("Queued {queued} planned shot{} in sequence", if queued == 1 { "" } else { "s" }), false);
+    }
+}
+
+/// Remove a non-story track (and any clips on it) and persist immediately.
+pub(crate) fn remove_track(studio: &mut Studio, track_id: &str) {
+    let name =
+        studio.video.films.info.tracks.iter().find(|t| t.id == track_id).map(|t| format!("{} ({})", t.code, t.name)).unwrap_or_default();
+    if !studio.video.films.info.remove_track(track_id) {
+        studio.toast("The main Story shots track (V1) cannot be removed.", true);
+        return;
+    }
+    if studio.video.films.renaming_track.as_ref().is_some_and(|(id, _)| id == track_id) {
+        studio.video.films.renaming_track = None;
+    }
+    if let Some(sel) = &studio.video.films.selected_clip
+        && !studio.video.films.info.clips.iter().any(|c| &c.id == sel)
+    {
+        studio.video.films.selected_clip = studio
+            .video
+            .films
+            .info
+            .story_shot_indices()
+            .first()
+            .map(|&i| studio.video.films.info.clips[i].id.clone())
+            .or_else(|| studio.video.films.info.clips.first().map(|c| c.id.clone()));
+    }
+    keep(studio);
+    studio.toast(format!("Removed track {name}"), false);
+}
+
+/// Add an asset from the Gallery onto the open film (either onto a specific `target_track` or the default track for its kind).
+pub(crate) fn add_asset_to_film(studio: &mut Studio, a: &Asset) {
+    add_asset_to_track(studio, a, None);
+}
+
+pub(crate) fn add_asset_to_track(studio: &mut Studio, a: &Asset, target_track: Option<&str>) {
+    if studio.video.films.open.is_none() {
+        create_new(studio, "");
+    }
+    let fs = &mut studio.video.films;
+    let lib = studio.runner.library();
+    let explicit_kind = target_track.and_then(|tid| fs.info.tracks.iter().find(|t| t.id == tid).map(|t| t.kind));
+
+    let (kind, track_id, dur) = match (a.want, explicit_kind) {
+        (Want::Video, Some(TrackKind::Audio)) => {
+            let secs = a
+                .current(Step::Video)
+                .and_then(|rel| studio.meta.record(&lib.abs(a, rel)))
+                .and_then(|r| r.settings["seconds"].as_f64())
+                .filter(|&s| s > 0.2)
+                .unwrap_or(5.0);
+            (ClipKind::Audio, target_track.unwrap().to_string(), secs)
+        }
+        (Want::Video, _) => {
+            let tid = target_track
+                .filter(|_| explicit_kind == Some(TrackKind::Video))
+                .map(String::from)
+                .or_else(|| fs.info.story_track_id().map(String::from))
+                .unwrap_or_else(|| fs.info.add_track(TrackKind::Video, Some("Story shots")));
+            let secs = a
+                .current(Step::Video)
+                .and_then(|rel| studio.meta.record(&lib.abs(a, rel)))
+                .and_then(|r| r.settings["seconds"].as_f64())
+                .filter(|&s| s > 0.2)
+                .unwrap_or(5.0);
+            (ClipKind::Shot, tid, secs)
+        }
+        (Want::Picture, _) => {
+            let tid = target_track
+                .filter(|_| explicit_kind == Some(TrackKind::Video))
+                .map(String::from)
+                .or_else(|| fs.info.tracks.iter().find(|t| t.kind == TrackKind::Video && !t.story).map(|t| t.id.clone()))
+                .unwrap_or_else(|| fs.info.add_track(TrackKind::Video, Some("Cutaways & titles")));
+            (ClipKind::Picture, tid, 3.5)
+        }
+        (Want::Music, _) => {
+            let tid = target_track
+                .filter(|_| explicit_kind == Some(TrackKind::Audio))
+                .map(String::from)
+                .or_else(|| fs.info.tracks.iter().rev().find(|t| t.kind == TrackKind::Audio).map(|t| t.id.clone()))
+                .unwrap_or_else(|| fs.info.add_track(TrackKind::Audio, Some("Music")));
+            let dur = fs.info.duration().max(15.0);
+            (ClipKind::Music, tid, dur)
+        }
+        _ => return,
+    };
+    let track_code = fs.info.tracks.iter().find(|t| t.id == track_id).map(|t| t.code.clone()).unwrap_or_default();
+    let end_on_track =
+        fs.info.clips.iter().filter(|c| c.track_id == track_id).map(artlab_core::films::FilmClip::end).fold(0.0_f64, f64::max);
+    let id = fs.info.next_id("c");
+    let start = (end_on_track * 10.0).round() / 10.0;
+    fs.info.clips.push(artlab_core::films::FilmClip {
+        id: id.clone(),
+        track_id,
+        kind,
+        name: a.name.clone(),
+        start,
+        duration: (dur * 10.0).round() / 10.0,
+        asset: Some(a.id.clone()),
+        duck: kind == ClipKind::Music,
+        volume: if kind == ClipKind::Music { 0.55 } else { 0.9 },
+        ..Default::default()
+    });
+    fs.selected_clip = Some(id);
+    fs.tab = FilmTab::Shot;
+    keep(studio);
+    studio.toast(format!("Added \"{}\" to {track_code}", a.name), false);
+}
+
+/// Pin an asset (picture, video or music) into the open film's `@cast` references.
+pub(crate) fn pin_asset_as_ref(studio: &mut Studio, a: &Asset) {
+    if studio.video.films.open.is_none() {
+        create_new(studio, "");
+    }
+    let lib = studio.runner.library();
+    let (kind, rel) = match a.want {
+        Want::Picture => (FilmRefKind::Picture, a.current(Step::Picture)),
+        Want::Video => (FilmRefKind::Video, a.current(Step::Video)),
+        Want::Music => (FilmRefKind::Audio, a.current(Step::Music)),
+        _ => (FilmRefKind::Picture, a.current(Step::Picture)),
+    };
+    let Some(rel) = rel else {
+        studio.toast("That asset has no file to pin yet.", true);
+        return;
+    };
+    let path = lib.abs(a, rel);
+    let tag = studio.video.films.info.pin_ref(&a.name, kind, &a.name, Some(a.id.clone()), path);
+    keep(studio);
+    studio.toast(format!("Pinned @{tag} to film references"), false);
+}
+
+/// Use a picture asset as the selected story shot's Start frame (switching the shot to Start/End frame mode).
+pub(crate) fn use_asset_as_start_frame(studio: &mut Studio, a: &Asset) {
+    let Some(rel) = a.current(Step::Picture) else { return };
+    let path = studio.runner.library().abs(a, rel);
+    let Some(cid) = studio.video.films.selected_clip.clone() else {
+        studio.toast("Select a shot on V1 first.", true);
+        return;
+    };
+    if let Some(c) = studio.video.films.info.clips.iter_mut().find(|c| c.id == cid) {
+        c.gen_mode = ShotGenMode::Frames;
+        c.start_frame = Some(FrameSource::File { path, label: a.name.clone() });
+        studio.video.films.tab = FilmTab::Shot;
+        keep(studio);
+        studio.toast(format!("Set \"{}\" as Start frame", a.name), false);
+    }
+}
+
+/// Format seconds as `M:SS.t`.
+pub(crate) fn clock(t: f64) -> String {
+    let t = t.max(0.0);
+    format!("{}:{:04.1}", (t / 60.0) as u64, t % 60.0)
+}
+
+/// Format linear volume gain (0.0..=1.5) as dB text.
+pub(crate) fn vol_db(v: f32) -> String {
+    if v <= 0.005 {
+        "-∞ dB".into()
+    } else {
+        let db = 20.0 * v.log10();
+        format!("{}{db:.1} dB", if db >= 0.0 { "+" } else { "" })
+    }
+}
+
+/// Gallery picker modal for Films (pick a Start/End frame picture, a `@cast` ref, or a track clip).
+pub(crate) fn picker_window(ctx: &egui::Context, studio: &mut Studio) {
+    let Some(pick) = studio.video.films.picking.clone() else { return };
+    let target_kind = match &pick {
+        FilmPick::TrackClip(tid) => studio.video.films.info.tracks.iter().find(|t| t.id == *tid).map(|t| t.kind),
+        _ => None,
+    };
+    let title = match &pick {
+        FilmPick::Frame { start: true, .. } => "Pick Start frame from Gallery".to_string(),
+        FilmPick::Frame { start: false, .. } => "Pick End frame from Gallery".to_string(),
+        FilmPick::CastRef => "Pin @reference from Gallery".to_string(),
+        FilmPick::TrackClip(tid) => {
+            let tlabel = studio
+                .video
+                .films
+                .info
+                .tracks
+                .iter()
+                .find(|t| t.id == *tid)
+                .map(|t| format!("{} ({})", t.code, t.name))
+                .unwrap_or_else(|| "track".into());
+            format!("Add media to {tlabel}")
+        }
+    };
+    let lib = studio.runner.library();
+    let items: Vec<(Asset, PathBuf, Option<PathBuf>)> = studio
+        .assets
+        .iter()
+        .filter_map(|a| match &pick {
+            FilmPick::Frame { .. } => {
+                let rel = a.current(Step::Picture)?;
+                let p = lib.abs(a, rel);
+                Some((a.clone(), p.clone(), Some(p)))
+            }
+            FilmPick::CastRef => match a.want {
+                Want::Picture => {
+                    let p = lib.abs(a, a.current(Step::Picture)?);
+                    Some((a.clone(), p.clone(), Some(p)))
+                }
+                Want::Video => {
+                    let p = lib.abs(a, a.current(Step::Video)?);
+                    let poster = super::poster(&p);
+                    Some((a.clone(), p, poster))
+                }
+                Want::Music => {
+                    let p = lib.abs(a, a.current(Step::Music)?);
+                    Some((a.clone(), p, None))
+                }
+                _ => None,
+            },
+            FilmPick::TrackClip(_) => match (a.want, target_kind) {
+                (Want::Picture, Some(TrackKind::Video) | None) => {
+                    let p = lib.abs(a, a.current(Step::Picture)?);
+                    Some((a.clone(), p.clone(), Some(p)))
+                }
+                (Want::Video, _) => {
+                    let p = lib.abs(a, a.current(Step::Video)?);
+                    let poster = super::poster(&p);
+                    Some((a.clone(), p, poster))
+                }
+                (Want::Music, Some(TrackKind::Audio) | None) => {
+                    let p = lib.abs(a, a.current(Step::Music)?);
+                    Some((a.clone(), p, None))
+                }
+                _ => None,
+            },
+        })
+        .collect();
+
+    let mut close = false;
+    let mut chosen: Option<(Asset, PathBuf)> = None;
+    let frame = egui::Frame::new().fill(*PANEL).stroke(Stroke::new(1.0, *LINE)).corner_radius(16).inner_margin(Margin::same(20));
+    let modal = egui::Modal::new("film-picker".into()).backdrop_color(theme::BACKDROP).frame(frame).show(ctx, |ui| {
+        let w = 680f32.min(ctx.content_rect().width() - 80.0);
+        ui.set_width(w);
+        ui.horizontal(|ui| {
+            ui.label(theme::bold(title, 16.0));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                close |= theme::icon_button(ui, icon::X, false, "Close (Esc)").clicked();
+            });
+        });
+        ui.add_space(8.0);
+        if items.is_empty() {
+            ui.label(theme::weak("Nothing matching in the Gallery yet."));
+        } else {
+            let cols = 4usize;
+            let gap = 8.0;
+            let card_w = ((w - gap * (cols as f32 - 1.0) - 8.0) / cols as f32).floor();
+            egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                for row in items.chunks(cols) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for (a, path, preview) in row {
+                            let (r, resp) = ui.allocate_exact_size(vec2(card_w, card_w * 0.72 + 26.0), Sense::click());
+                            ui.painter().rect_filled(r, 8, if resp.hovered() { *CARD_HI } else { *CARD });
+                            let pic_r = Rect::from_min_size(r.min + vec2(4.0, 4.0), vec2(card_w - 8.0, card_w * 0.72 - 6.0));
+                            if let Some(t) = preview.as_ref().and_then(|p| thumb(ctx, &mut studio.textures, p, 256)) {
+                                crate::ui::picture_in(ui, &t, pic_r, false);
+                            } else {
+                                ui.painter().rect_filled(pic_r, 6, *theme::SIDE);
+                                let glyph = if a.want == Want::Music { icon::MUSIC_NOTES } else { icon::FILM_STRIP };
+                                ui.painter().text(
+                                    pic_r.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    glyph,
+                                    egui::FontId::proportional(20.0),
+                                    *TEXT3,
+                                );
+                            }
+                            ui.painter().text(
+                                egui::pos2(r.min.x + 6.0, r.max.y - 12.0),
+                                egui::Align2::LEFT_CENTER,
+                                truncate(&a.name, 18),
+                                theme::medium(11.5),
+                                *TEXT,
+                            );
+                            if resp.clicked() {
+                                chosen = Some((a.clone(), path.clone()));
+                            }
+                        }
+                    });
+                    ui.add_space(gap);
+                }
+            });
+        }
+    });
+    if modal.should_close() || close {
+        studio.video.films.picking = None;
+    }
+    if let Some((a, path)) = chosen {
+        studio.video.films.picking = None;
+        match pick {
+            FilmPick::Frame { clip_id, start } => {
+                if let Some(c) = studio.video.films.info.clips.iter_mut().find(|c| c.id == clip_id) {
+                    let src = FrameSource::File { path, label: a.name };
+                    if start {
+                        c.start_frame = Some(src);
+                    } else {
+                        c.end_frame = Some(src);
+                    }
+                    keep(studio);
+                }
+            }
+            FilmPick::CastRef => pin_asset_as_ref(studio, &a),
+            FilmPick::TrackClip(tid) => add_asset_to_track(studio, &a, Some(&tid)),
+        }
+    }
+}
+
+/// Handle a file picked via native file dialog for a film frame or reference.
+pub(crate) fn file_picked(studio: &mut Studio, clip_id: Option<String>, start: bool, path: PathBuf) {
+    let label = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
+    if let Some(cid) = clip_id {
+        if let Some(c) = studio.video.films.info.clips.iter_mut().find(|c| c.id == cid) {
+            let src = FrameSource::File { path, label };
+            if start {
+                c.start_frame = Some(src);
+            } else {
+                c.end_frame = Some(src);
+            }
+            keep(studio);
+        }
+    } else {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        let kind = if ["wav", "flac", "mp3", "ogg", "opus", "m4a"].contains(&ext.as_str()) {
+            FilmRefKind::Audio
+        } else if super::CLIPS.contains(&ext.as_str()) {
+            FilmRefKind::Video
+        } else {
+            FilmRefKind::Picture
+        };
+        let tag = studio.video.films.info.pin_ref(&label, kind, &label, None, path);
+        keep(studio);
+        studio.toast(format!("Pinned @{tag} to film references"), false);
+    }
+}
+
+/// Draw the film's rendered cuts under the right-hand Versions tab when `VideoPanel::Films` is open.
+pub(crate) fn versions(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Context) {
+    let Some(a) = open(studio) else {
+        ui.label(theme::weak("Open or create a film to see its rendered versions."));
+        return;
+    };
+    let lib = studio.runner.library();
+    let list: Vec<(usize, PathBuf)> =
+        a.step(Step::Video).map(|s| s.versions.iter().enumerate().map(|(i, v)| (i, lib.abs(&a, v))).collect()).unwrap_or_default();
+    let current = a.step(Step::Video).and_then(|s| s.current);
+    ui.label(theme::weak(format!("{}  ·  {} render{}", truncate(&a.name, 26), list.len(), if list.len() == 1 { "" } else { "s" })));
+    ui.add_space(4.0);
+    if list.is_empty() {
+        ui.label(theme::weak("No rendered cuts yet. Press Render film… to export your first cut."));
+        return;
+    }
+    egui::ScrollArea::vertical().id_salt("film-versions").auto_shrink([false, false]).show(ui, |ui| {
+        for (i, path) in list.iter().rev() {
+            let rec = studio.meta.record(path);
+            let num = a.step(Step::Video).map_or(i + 1, |s| s.number(*i));
+            let is_cur = current == Some(*i);
+            egui::Frame::new()
+                .fill(if is_cur { *theme::PICKED } else { *CARD })
+                .corner_radius(10)
+                .stroke(Stroke::new(1.0, if is_cur { *ACCENT } else { *LINE }))
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        if let Some(t) = super::poster(path).and_then(|p| thumb(ctx, &mut studio.textures, &p, 128)) {
+                            let (r, _) = ui.allocate_exact_size(vec2(64.0, 38.0), Sense::hover());
+                            crate::ui::picture_in(ui, &t, r, false);
+                        }
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("v{num}")).font(theme::semibold(13.0)).color(*TEXT));
+                                if is_cur {
+                                    ui.label(RichText::new(icon::STAR).size(11.0).color(*ACCENT));
+                                }
+                            });
+                            if let Some(r) = &rec {
+                                let secs = r.settings["seconds"].as_f64().unwrap_or(0.0);
+                                let w = r.settings["width"].as_u64().unwrap_or(0);
+                                let h = r.settings["height"].as_u64().unwrap_or(0);
+                                ui.label(theme::weak(format!("{} · {w}×{h}", clock(secs))));
+                            }
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::icon_button(ui, icon::ARROW_SQUARE_OUT, false, "Open rendered video").clicked() {
+                                crate::ui::open_path(path);
+                            }
+                        });
+                    });
+                });
+            ui.add_space(6.0);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use artlab_core::Settings;
+
+    fn test_studio(dir: &std::path::Path) -> Studio {
+        let mut s = Settings::default();
+        s.library_dir = dir.join("lib");
+        s.models_dir = dir.join("models");
+        let cfg = dir.join("settings.json");
+        s.save_to(&cfg).unwrap();
+        Studio::for_test(cfg).unwrap()
+    }
+
+    fn run_frame(ctx: &egui::Context, studio: &mut Studio, events: Vec<egui::Event>) {
+        let input =
+            egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1600.0, 960.0))), events, ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            egui::Panel::left("test-film-left").exact_size(368.0).show(ui, |ui| {
+                left_panel(ui, studio, ctx);
+            });
+            let central = ui.available_rect_before_wrap();
+            ui.scope_builder(egui::UiBuilder::new().max_rect(central), |ui| {
+                stage(ui, studio, ctx, central);
+            });
+            picker_window(ctx, studio);
+            render_window(ctx, studio);
+        });
+        out.textures_delta.clear();
+    }
+
+    fn click_at(ctx: &egui::Context, studio: &mut Studio, pos: egui::Pos2) {
+        run_frame(ctx, studio, vec![egui::Event::PointerMoved(pos)]);
+        run_frame(
+            ctx,
+            studio,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            ],
+        );
+        run_frame(
+            ctx,
+            studio,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+            ],
+        );
+    }
+
+    #[test]
+    fn film_shots_and_tracks_create_rename_move_delete_and_render_ui() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut studio = test_studio(dir.path());
+        create_new(&mut studio, "Windward Test");
+        assert!(studio.video.films.open.is_some());
+        assert_eq!(studio.video.films.info.story_shot_indices().len(), 1);
+
+        // Add second & third shots, verify deletion closes gap cleanly.
+        let s2 = studio.video.films.info.add_planned_shot(ShotGenMode::Frames, Some("Shot 2"), "Dock", 5.0);
+        let s3 = studio.video.films.info.add_planned_shot(ShotGenMode::Continue, Some("Shot 3"), "Airship", 4.0);
+        keep(&mut studio);
+        assert_eq!(studio.video.films.info.story_shot_indices().len(), 3);
+        remove_clip(&mut studio, &s2);
+        assert_eq!(studio.video.films.info.story_shot_indices().len(), 2);
+        let s3_clip = studio.video.films.info.clips.iter().find(|c| c.id == s3).unwrap();
+        assert!((s3_clip.start - 5.0).abs() < 0.05, "gap closed after deleting Shot 2: got {}", s3_clip.start);
+
+        // Add, rename, reorder, and remove tracks, and persist through sync().
+        let a4 = studio.video.films.info.add_track(TrackKind::Audio, Some("Foley"));
+        assert!(studio.video.films.info.rename_track(&a4, "Wind & Ropes"));
+        keep(&mut studio);
+        sync(&mut studio);
+        assert_eq!(studio.video.films.info.tracks.iter().find(|t| t.id == a4).unwrap().name, "Wind & Ropes");
+        remove_track(&mut studio, &a4);
+        assert!(studio.video.films.info.tracks.iter().all(|t| t.id != a4));
+        // Primary story track V1 stays protected.
+        remove_track(&mut studio, "v1");
+        assert!(studio.video.films.info.tracks.iter().any(|t| t.id == "v1"));
+
+        // Run real egui frames for both tabs + render modal and verify interactive track clicks work!
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        for tab in [FilmTab::Shot, FilmTab::Film] {
+            studio.video.films.tab = tab;
+            run_frame(&ctx, &mut studio, Vec::new());
+            run_frame(&ctx, &mut studio, Vec::new());
+        }
+
+        // Verify the V2 track header trash button actually receives a real pointer click (not stolen by row_resp!).
+        // Layout math for 1600x960: left panel = 368px; stage area starts at x = 368 + 16 = 384;
+        // header = 34px + 8px gap + stage_h (380) + 8px gap = tl_r.min.y = 12 + 34 + 8 + 380 + 8 = 442;
+        // toolbar = 36px + 1px line + ruler = 24px => first track (V2) row starts at y = 503;
+        // track header right edge = 384 + 224 = 608; inner right edge = 600; trash button is rightmost (x ~ 591, y ~ 516).
+        let tracks_before = studio.video.films.info.tracks.len();
+        assert!(studio.video.films.info.tracks.iter().any(|t| t.id == "v2"));
+        // Also test clicking the pencil (rename) icon just to the left of trash (x ~ 571, y ~ 516).
+        click_at(&ctx, &mut studio, egui::pos2(571.0, 516.0));
+        assert_eq!(
+            studio.video.films.renaming_track.as_ref().map(|(id, _)| id.as_str()),
+            Some("v2"),
+            "clicking V2 pencil icon must open inline track rename (check header click priority/coordinates)"
+        );
+        // Cancel rename with Escape, then click V2 trash icon at (591, 516) to verify track removal.
+        run_frame(
+            &ctx,
+            &mut studio,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(studio.video.films.renaming_track.is_none(), "Escape should cancel inline track rename");
+
+        click_at(&ctx, &mut studio, egui::pos2(591.0, 516.0));
+        assert_eq!(studio.video.films.info.tracks.len(), tracks_before - 1, "clicking V2 trash icon must remove the V2 track");
+        assert!(studio.video.films.info.tracks.iter().all(|t| t.id != "v2"));
+    }
+
+    #[test]
+    fn film_audio_plan_respects_keep_mute_unlink_and_track_solo() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut studio = test_studio(dir.path());
+        create_new(&mut studio, "Audio Mix Test");
+
+        let shot_path = dir.path().join("shot1.mp4");
+        let music_path = dir.path().join("score.wav");
+        let sfx_path = dir.path().join("wind.wav");
+
+        // Configure shot 1 on V1 with a concrete file and Keep audio.
+        let s1_id = studio.video.films.info.clips[0].id.clone();
+        studio.video.films.info.clips[0].file = Some(shot_path.clone());
+        studio.video.films.info.clips[0].volume = 0.8;
+
+        // Add music on A3 and SFX on A2.
+        let m_id = studio.video.films.info.next_id("c");
+        studio.video.films.info.clips.push(artlab_core::films::FilmClip {
+            id: m_id,
+            track_id: "a3".into(),
+            kind: ClipKind::Music,
+            name: "Score".into(),
+            start: 0.0,
+            duration: 10.0,
+            file: Some(music_path.clone()),
+            volume: 0.6,
+            duck: true,
+            looped: true,
+            ..Default::default()
+        });
+        let sfx_id = studio.video.films.info.next_id("c");
+        studio.video.films.info.clips.push(artlab_core::films::FilmClip {
+            id: sfx_id,
+            track_id: "a2".into(),
+            kind: ClipKind::Audio,
+            name: "Wind".into(),
+            start: 1.0,
+            duration: 4.0,
+            file: Some(sfx_path.clone()),
+            volume: 0.5,
+            ..Default::default()
+        });
+
+        // All 3 clips present initially.
+        let plan = build_audio_plan(&studio);
+        assert_eq!(plan.len(), 3);
+        assert!(plan.iter().any(|c| c.path == shot_path && c.is_voice && (c.volume - 0.8).abs() < 1e-4));
+        // A3 default track volume is 0.55 => effective volume 0.6 * 0.55 = 0.33.
+        assert!(plan.iter().any(|c| c.path == music_path && c.duck && c.looped && (c.volume - 0.33).abs() < 1e-3));
+        assert!(plan.iter().any(|c| c.path == sfx_path));
+
+        // Muting V1 shot's own audio drops shot_path from plan.
+        studio.video.films.info.clips.iter_mut().find(|c| c.id == s1_id).unwrap().audio_mode = ClipAudioMode::Mute;
+        let plan = build_audio_plan(&studio);
+        assert!(!plan.iter().any(|c| c.path == shot_path));
+        assert_eq!(plan.len(), 2);
+
+        // Soloing A3 excludes A2 (Wind).
+        studio.video.films.info.tracks.iter_mut().find(|t| t.id == "a3").unwrap().solo = true;
+        let plan = build_audio_plan(&studio);
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].path, music_path);
+
+        // Volume and mute toggle preserve previous non-zero volume.
+        studio.video.films.set_volume(0.65);
+        assert!((studio.video.films.volume - 0.65).abs() < 1e-4);
+        studio.video.films.toggle_mute();
+        assert!(studio.video.films.volume <= 0.001);
+        studio.video.films.toggle_mute();
+        assert!((studio.video.films.volume - 0.65).abs() < 1e-4);
+    }
+}

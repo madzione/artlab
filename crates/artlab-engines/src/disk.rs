@@ -70,7 +70,7 @@ fn maker(a: &Asset) -> Option<SetModel> {
         Want::Prop | Want::Props | Want::Character => None,
         Want::Picture => a.current(Step::Model).is_none().then_some(SetModel::QwenImage),
         Want::Music | Want::Record => Some(SetModel::AceMusic),
-        Want::Video => Some(SetModel::H3),
+        Want::Video | Want::Film => Some(SetModel::H3),
     }
 }
 

@@ -31,6 +31,10 @@ pub enum Group {
     Records,
     /// Music: songs.
     Songs,
+    /// Video: multi-shot films (docs/video-studio.md#films).
+    Films,
+    /// Video: single clips.
+    Videos,
     /// One of the person's boards.
     Board(String),
 }
@@ -44,6 +48,8 @@ impl Group {
             Group::Pictures => a.want == Want::Picture,
             Group::Records => a.want == Want::Record,
             Group::Songs => a.want == Want::Music,
+            Group::Films => a.want == Want::Film,
+            Group::Videos => a.want == Want::Video,
             Group::Board(b) => a.boards.contains(b),
         }
     }
@@ -124,6 +130,7 @@ fn open_asset(studio: &Studio) -> Option<String> {
         Mode::Image => studio.pics.shown.as_ref().map(|(id, _)| id.clone()),
         Mode::Music if studio.music.tool == crate::music_studio::MusicTool::Records => studio.music.records.open.clone(),
         Mode::Music => studio.music.shown.as_ref().map(|(id, _)| id.clone()),
+        Mode::Video if studio.video.tool == crate::video_studio::VideoPanel::Films => studio.video.films.open.clone(),
         Mode::Video => studio.video.shown.as_ref().map(|(id, _)| id.clone()),
     }
 }
@@ -147,6 +154,9 @@ fn video_file(studio: &Studio, a: &Asset) -> Option<PathBuf> {
 
 /// 3D / RGBA / 2K / 1K.
 fn badge(studio: &mut Studio, a: &Asset) -> Option<&'static str> {
+    if a.want == Want::Film {
+        return Some("FILM");
+    }
     if matches!(a.want, Want::Music | Want::Video | Want::Record) {
         return None;
     }
@@ -241,11 +251,18 @@ pub fn grid(ui: &mut egui::Ui, studio: &mut Studio, viewer: &mut ViewerState, ct
     }
     let music = studio.mode == Mode::Music;
     let video = studio.mode == Mode::Video;
-    // Music lists music only, Video videos only, 3D and Image everything else; the kinds don't apply to either.
-    if (music || video) && matches!(studio.gallery.group, Group::Characters | Group::Props | Group::Pictures) {
+    let in_films = video && studio.video.tool == crate::video_studio::VideoPanel::Films;
+    // Music lists music only; Video lists videos/films (and in Films also pictures and music to add onto tracks).
+    if (music || (video && !in_films)) && matches!(studio.gallery.group, Group::Characters | Group::Props | Group::Pictures) {
         studio.gallery.group = Group::All;
     }
-    if !music && matches!(studio.gallery.group, Group::Records | Group::Songs) {
+    if !music && !in_films && matches!(studio.gallery.group, Group::Records | Group::Songs) {
+        studio.gallery.group = Group::All;
+    }
+    if in_films && studio.gallery.group == Group::Records {
+        studio.gallery.group = Group::All;
+    }
+    if !video && matches!(studio.gallery.group, Group::Films | Group::Videos) {
         studio.gallery.group = Group::All;
     }
     let all_boards = boards(&studio.assets);
@@ -258,6 +275,16 @@ pub fn grid(ui: &mut egui::Ui, studio: &mut Studio, viewer: &mut ViewerState, ct
         }
         if music {
             chips.extend([(Group::Records, "Records".into()), (Group::Songs, "Songs".into())]);
+        }
+        if in_films {
+            chips.extend([
+                (Group::Films, "Films".into()),
+                (Group::Videos, "Videos".into()),
+                (Group::Pictures, "Pictures".into()),
+                (Group::Songs, "Music".into()),
+            ]);
+        } else if video {
+            chips.extend([(Group::Films, "Films".into()), (Group::Videos, "Videos".into())]);
         }
         chips.extend(all_boards.iter().map(|b| (Group::Board(b.clone()), b.clone())));
         for (g, label) in chips {
@@ -314,12 +341,19 @@ pub fn grid(ui: &mut egui::Ui, studio: &mut Studio, viewer: &mut ViewerState, ct
         .assets
         .iter()
         .filter(|a| {
-            group.holds(a) && found(a, &search) && matches!(a.want, Want::Music | Want::Record) == music && (a.want == Want::Video) == video
+            let mode_ok = if in_films {
+                matches!(a.want, Want::Film | Want::Video | Want::Picture | Want::Music)
+            } else {
+                matches!(a.want, Want::Music | Want::Record) == music && matches!(a.want, Want::Video | Want::Film) == video
+            };
+            group.holds(a) && found(a, &search) && mode_ok
         })
         .map(|a| {
             let file = if a.want == Want::Music {
                 music_file(studio, a)
-            } else if video {
+            } else if a.want == Want::Film {
+                crate::video_studio::films::poster_of(studio, a)
+            } else if a.want == Want::Video {
                 video_file(studio, a)
             } else {
                 card_picture(studio, a)
@@ -411,6 +445,16 @@ fn card(
         crate::music_studio::cover_in(ui, studio, ctx, pic, img, 256);
     } else if a.want == Want::Video {
         video_card(ui, studio, ctx, pic, img);
+    } else if a.want == Want::Film {
+        match pic.and_then(|p| thumb(ctx, &mut studio.textures, p, 256)) {
+            Some(t) => {
+                crate::ui::picture_in(ui, &t, img, false);
+            }
+            None => {
+                ui.painter().rect_filled(img, 8, theme::FILM_BG);
+                ui.painter().text(img.center(), Align2::CENTER_CENTER, icon::FILM_STRIP, egui::FontId::proportional(24.0), *TEXT3);
+            }
+        }
     } else {
         match pic.and_then(|p| thumb(ctx, &mut studio.textures, p, 256)) {
             Some(t) => {
@@ -439,6 +483,8 @@ fn card(
     ui.painter().text(egui::pos2(r.min.x + 8.0, r.max.y - 26.0), Align2::LEFT_CENTER, truncate(&a.name, 20), theme::medium(12.0), *TEXT);
     let (sub, colour) = if a.want == Want::Record {
         (a.record.as_ref().map(crate::music_studio::record_line).unwrap_or_default(), if busy { *ACCENT } else { *TEXT3 })
+    } else if a.want == Want::Film {
+        (a.film.as_ref().map(crate::video_studio::films::film_line).unwrap_or_default(), if busy { *ACCENT } else { *TEXT3 })
     } else if matches!(a.want, Want::Picture | Want::Music | Want::Video) {
         let step = match a.want {
             Want::Music => Step::Music,
@@ -480,12 +526,28 @@ fn card(
     }
     let resp = resp.on_hover_text(if a.want == Want::Record {
         crate::music_studio::record_told(a)
+    } else if a.want == Want::Film {
+        crate::video_studio::films::film_told(a)
     } else if a.description.is_empty() {
         a.name.clone()
     } else {
         a.description.clone()
     });
-    if resp.clicked() {
+    // In Video › Films, draw a one-click "+ Add" button on Video, Picture and Music cards to append directly onto the film's timeline.
+    let mut quick_add_to_film = false;
+    let in_films = studio.mode == Mode::Video && studio.video.tool == crate::video_studio::VideoPanel::Films;
+    if in_films && matches!(a.want, Want::Video | Want::Picture | Want::Music) {
+        let add_r = egui::Rect::from_min_max(egui::pos2(img.max.x - 54.0, img.max.y - 24.0), img.max - vec2(4.0, 4.0));
+        let ar = ui.interact(add_r, ui.id().with(("film-add", &a.id)), Sense::click());
+        ui.painter().rect_filled(add_r, 5, if ar.hovered() { theme::EMBER_HI } else { theme::EMBER });
+        ui.painter().text(add_r.center(), Align2::CENTER_CENTER, "+ Add", theme::semibold(10.5), theme::ON_EMBER);
+        if ar.on_hover_text("Add directly onto the open film's timeline").clicked() {
+            quick_add_to_film = true;
+        }
+    }
+    if quick_add_to_film {
+        crate::video_studio::films::add_asset_to_film(studio, a);
+    } else if resp.clicked() {
         match studio.mode {
             Mode::ThreeD => crate::ui::select(studio, viewer, a),
             Mode::Image => crate::image_studio::show_picture(studio, &a.id, None),
@@ -497,6 +559,8 @@ fn card(
                     studio.music.tool = crate::music_studio::MusicTool::Generate;
                 }
             }
+            Mode::Video if a.want == Want::Film => crate::video_studio::films::show_film(studio, &a.id),
+            Mode::Video if in_films => crate::video_studio::films::add_asset_to_film(studio, a),
             Mode::Video => crate::video_studio::show_video(studio, &a.id, None),
         }
     }
@@ -558,6 +622,39 @@ fn card(
             crate::image_studio::set_mode(studio, Mode::Video);
             ui.close();
         }
+        if a.want == Want::Film {
+            if ui.button(format!("{}  Open film", icon::FILM_STRIP)).clicked() {
+                crate::video_studio::films::show_film(studio, &a.id);
+                ui.close();
+            }
+            if ui.button(format!("{}  Render film…", icon::FLOPPY_DISK)).clicked() {
+                crate::video_studio::films::show_film(studio, &a.id);
+                crate::video_studio::films::open_render(studio);
+                ui.close();
+            }
+        }
+        if matches!(a.want, Want::Video | Want::Picture | Want::Music) {
+            let film_lbl = if studio.video.films.open.is_some() { "Add to open film" } else { "Start a film with this" };
+            if ui.button(format!("{}  {film_lbl}", icon::FILM_STRIP)).clicked() {
+                crate::video_studio::films::add_asset_to_film(studio, a);
+                studio.video.tool = crate::video_studio::VideoPanel::Films;
+                crate::image_studio::set_mode(studio, Mode::Video);
+                ui.close();
+            }
+            if studio.video.films.open.is_some() && ui.button(format!("{}  Pin as @ref in film", icon::USERS_THREE)).clicked() {
+                crate::video_studio::films::pin_asset_as_ref(studio, a);
+                ui.close();
+            }
+            if a.want == Want::Picture
+                && studio.video.films.open.is_some()
+                && ui.button(format!("{}  Use as shot Start frame", icon::FILM_SLATE)).clicked()
+            {
+                crate::video_studio::films::use_asset_as_start_frame(studio, a);
+                studio.video.tool = crate::video_studio::VideoPanel::Films;
+                crate::image_studio::set_mode(studio, Mode::Video);
+                ui.close();
+            }
+        }
         if a.want == Want::Video && ui.button(format!("{}  Rename…", icon::PENCIL_SIMPLE)).clicked() {
             crate::video_studio::show_video(studio, &a.id, None);
             studio.video.renaming = Some((a.id.clone(), a.name.clone()));
@@ -615,6 +712,8 @@ fn card(
             "Busy: wait for its run to finish (or cancel it)"
         } else if a.want == Want::Record {
             "The record and its covers; its songs stay"
+        } else if a.want == Want::Film {
+            "The film and its rendered cuts; its shots and music stay"
         } else if studio.runner.library().encrypted(&a.id) {
             "Every picture, model and version of it, into the encrypted trash (Setup › Hidden assets)"
         } else {

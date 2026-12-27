@@ -2,6 +2,7 @@
 //! provenance records. No processes, no GPU, no GUI — everything here is plain data and
 //! file I/O, so it is cheap to test.
 
+pub mod films;
 pub mod gameready;
 pub mod hash;
 pub mod library;

@@ -19,7 +19,7 @@ impl Kind {
     pub fn of(want: Want) -> Kind {
         match want {
             Want::Character => Kind::Character,
-            Want::Prop | Want::Props | Want::Picture | Want::Music | Want::Video | Want::Record => Kind::Prop,
+            Want::Prop | Want::Props | Want::Picture | Want::Music | Want::Video | Want::Record | Want::Film => Kind::Prop,
         }
     }
 

@@ -127,6 +127,9 @@ pub struct Asset {
     /// For a record of the Music studio (docs/music-studio.md#records): its artist, style and songs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record: Option<crate::records::RecordInfo>,
+    /// For a film of the Video studio (docs/video-studio.md#films): its look, cast references, tracks and clips.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub film: Option<crate::films::FilmInfo>,
 }
 
 impl Asset {
@@ -369,6 +372,7 @@ impl Library {
             boards: Vec::new(),
             hidden: self.hide_new,
             record: None,
+            film: None,
         };
         self.save(&asset)?;
         Ok(asset)

@@ -258,8 +258,8 @@ pub fn sound_ready(clip: &Path) -> SoundStatus {
     if stale {
         std::fs::remove_file(&part).ok();
     }
-    if !part.exists() {
-        std::fs::write(&part, b"").ok();
+    // Atomically claim the `.part.wav` sentinel so concurrent callers (single-clip player + film mixer) never spawn duplicate FFmpeg jobs.
+    if std::fs::OpenOptions::new().write(true).create_new(true).open(&part).is_ok() {
         let (clip, wav, part, failed) = (clip.to_path_buf(), wav.clone(), part.clone(), failed.clone());
         std::thread::spawn(move || {
             let ok = Command::new(artlab_engines::video::ffmpeg::program("ffmpeg"))

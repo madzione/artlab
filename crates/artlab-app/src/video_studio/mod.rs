@@ -5,6 +5,7 @@
 //! named in Setup (its row, licence and Acknowledgements), not on these screens (the person's choice, docs/video-studio.md).
 
 mod edit;
+pub(crate) mod films;
 mod finish;
 mod forms;
 mod frames;
@@ -38,11 +39,12 @@ pub enum VideoPanel {
     References,
     Edit,
     Extend,
+    Films,
     Finish,
 }
 
 impl VideoPanel {
-    pub const ALL: [VideoPanel; 5] = [Self::Generate, Self::References, Self::Edit, Self::Extend, Self::Finish];
+    pub const ALL: [VideoPanel; 6] = [Self::Generate, Self::References, Self::Edit, Self::Extend, Self::Films, Self::Finish];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -50,12 +52,17 @@ impl VideoPanel {
             Self::References => "References",
             Self::Edit => "Edit",
             Self::Extend => "Extend",
+            Self::Films => "Films",
             Self::Finish => "Finish",
         }
     }
 
     pub fn from_key(s: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|t| t.label().eq_ignore_ascii_case(s) || (s.eq_ignore_ascii_case("refs") && *t == Self::References))
+        Self::ALL.into_iter().find(|t| {
+            t.label().eq_ignore_ascii_case(s)
+                || (s.eq_ignore_ascii_case("refs") && *t == Self::References)
+                || (s.eq_ignore_ascii_case("film") && *t == Self::Films)
+        })
     }
 
     fn glyph(self) -> &'static str {
@@ -64,6 +71,7 @@ impl VideoPanel {
             Self::References => icon::IMAGES,
             Self::Edit => icon::PENCIL_SIMPLE,
             Self::Extend => icon::ARROW_LINE_RIGHT,
+            Self::Films => icon::FILM_STRIP,
             Self::Finish => icon::SCISSORS,
         }
     }
@@ -74,6 +82,7 @@ impl VideoPanel {
             Self::References => "Video from pictures, clips and sounds you name in the words",
             Self::Edit => "Change one thing in the video in the player and keep the rest",
             Self::Extend => "Continue the video in the player",
+            Self::Films => "Longer, cohesive films: shared look, @cast references, start/end frames, multiple tracks, render final video",
             Self::Finish => "Upscale, trim, loop, fades, soundtrack, loudness, save",
         }
     }
@@ -98,6 +107,7 @@ pub struct VideoState {
     pub form: VideoForm,
     pub edit: EditForm,
     pub finish: FinishForm,
+    pub films: films::FilmsState,
     /// The video asset in the player, and the version shown (None: its current one).
     pub shown: Option<(String, Option<usize>)>,
     pub tab: GalleryTab,
@@ -118,6 +128,7 @@ impl VideoState {
             form: VideoForm::default(),
             edit: EditForm::default(),
             finish: FinishForm::default(),
+            films: films::FilmsState::new(),
             shown: None,
             tab: GalleryTab::Gallery,
             play: Playback::new(),
@@ -179,8 +190,17 @@ pub(crate) fn rename(studio: &mut Studio, asset: &str, name: &str) {
     }
 }
 
-/// The middle of the top bar in Video: the clip in the player.
+/// The middle of the top bar in Video: the clip in the player, or the open film.
 pub(crate) fn breadcrumb(ui: &mut egui::Ui, studio: &mut Studio) {
+    if studio.video.tool == VideoPanel::Films {
+        ui.label(RichText::new("Video").size(13.0).color(*TEXT3));
+        ui.label(RichText::new(icon::CARET_RIGHT).size(10.0).color(*TEXT3));
+        ui.label(RichText::new("Films").size(13.0).color(*TEXT3));
+        ui.label(RichText::new(icon::CARET_RIGHT).size(10.0).color(*TEXT3));
+        let title = if studio.video.films.open.is_some() { truncate(&studio.video.films.title, 40) } else { "New film".into() };
+        ui.label(RichText::new(title).font(theme::semibold(14.0)).color(*TEXT));
+        return;
+    }
     let Some((a, file)) = shown(studio) else {
         ui.label(theme::dim("No video open"));
         return;
@@ -201,23 +221,29 @@ pub(crate) fn breadcrumb(ui: &mut egui::Ui, studio: &mut Studio) {
 /// Everything below the top bar in Video mode.
 pub(crate) fn show(root: &mut egui::Ui, studio: &mut Studio, viewer: &mut ViewerState, ctx: &egui::Context) {
     follow_new(studio);
+    if studio.video.tool == VideoPanel::Films {
+        films::sync(studio);
+        films::maybe_save(studio, ctx);
+    }
     if std::mem::take(&mut studio.video.demo_run) {
         match studio.video.tool {
-            VideoPanel::Finish => {}
+            VideoPanel::Finish | VideoPanel::Films => {}
             VideoPanel::Edit => edit::run(studio),
             t => forms::run(studio, t),
         }
     }
     rail(root, studio);
+    let left_w = if studio.video.tool == VideoPanel::Films { 368.0 } else { 340.0 };
     let side = egui::Frame::new().fill(*BG).inner_margin(Margin { left: 0, right: 8, top: 8, bottom: 8 });
-    egui::Panel::left("video-tool").exact_size(340.0).resizable(false).show_separator_line(false).frame(side).show(root, |ui| match studio
-        .video
-        .tool
-    {
-        VideoPanel::Finish => finish::panel(ui, studio, ctx),
-        VideoPanel::Edit => edit::panel(ui, studio, ctx),
-        t => forms::panel(ui, studio, ctx, t),
-    });
+    egui::Panel::left("video-tool").exact_size(left_w).resizable(false).show_separator_line(false).frame(side).show(
+        root,
+        |ui| match studio.video.tool {
+            VideoPanel::Finish => finish::panel(ui, studio, ctx),
+            VideoPanel::Edit => edit::panel(ui, studio, ctx),
+            VideoPanel::Films => films::left_panel(ui, studio, ctx),
+            t => forms::panel(ui, studio, ctx, t),
+        },
+    );
     let right = egui::Frame::new().fill(*BG).inner_margin(Margin { left: 8, right: 8, top: 8, bottom: 8 });
     egui::Panel::right("video-gallery").exact_size(320.0).resizable(false).show_separator_line(false).frame(right).show(root, |ui| {
         crate::gallery::panel(ui, studio, viewer, ctx);
@@ -225,9 +251,15 @@ pub(crate) fn show(root: &mut egui::Ui, studio: &mut Studio, viewer: &mut Viewer
     let central = root.available_rect_before_wrap();
     root.scope_builder(egui::UiBuilder::new().max_rect(central), |ui| {
         ui.painter().rect_filled(central, 0, *BG);
-        stage::show(ui, studio, ctx, central);
+        if studio.video.tool == VideoPanel::Films {
+            films::stage(ui, studio, ctx, central);
+        } else {
+            stage::show(ui, studio, ctx, central);
+        }
     });
     picker(ctx, studio);
+    films::picker_window(ctx, studio);
+    films::render_window(ctx, studio);
     // Clips dropped anywhere on the window come in as video assets.
     let dropped = crate::ui::dropped(ctx, "Drop videos to bring them in");
     if !dropped.is_empty() {
@@ -235,7 +267,11 @@ pub(crate) fn show(root: &mut egui::Ui, studio: &mut Studio, viewer: &mut Viewer
     }
     let typing = ctx.memory(|m| m.focused().is_some());
     if !typing && ctx.input(|i| i.key_pressed(egui::Key::Space)) {
-        studio.video.play.toggle();
+        if studio.video.tool == VideoPanel::Films {
+            studio.video.films.toggle_play();
+        } else {
+            studio.video.play.toggle();
+        }
     }
 }
 
@@ -267,7 +303,13 @@ fn rail(root: &mut egui::Ui, studio: &mut Studio) {
             let (glyph, text) = if on { (*ACCENT, *TEXT) } else { (*TEXT2, *TEXT2) };
             ui.painter().text(rect.center() - vec2(0.0, 9.0), Align2::CENTER_CENTER, t.glyph(), FontId::proportional(20.0), glyph);
             ui.painter().text(rect.center() + vec2(0.0, 14.0), Align2::CENTER_CENTER, t.label(), FontId::proportional(11.0), text);
-            if r.on_hover_text(t.hint()).clicked() {
+            if r.on_hover_text(t.hint()).clicked() && studio.video.tool != t {
+                if studio.video.tool == VideoPanel::Films {
+                    films::keep(studio);
+                    studio.video.films.stop_playback();
+                } else if t == VideoPanel::Films {
+                    studio.video.play.pause_and_release();
+                }
                 studio.video.tool = t;
             }
             ui.add_space(4.0);
@@ -318,8 +360,12 @@ pub(crate) fn summary(s: &serde_json::Value) -> String {
     parts.join(" · ")
 }
 
-/// The Versions tab in Video: every version of the clip in the player, newest first, with how it was made.
+/// The Versions tab in Video: every version of the clip in the player, or the open film's rendered cuts.
 pub(crate) fn versions(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Context) {
+    if studio.video.tool == VideoPanel::Films {
+        films::versions(ui, studio, ctx);
+        return;
+    }
     let Some((a, file)) = shown(studio) else {
         ui.label(theme::weak("Open a video to see how it was made."));
         return;
@@ -525,6 +571,21 @@ pub(crate) fn files_picked(studio: &mut Studio, purpose: &crate::state::FilePurp
             let sheet = (*kind == SaveKind::Sheet).then_some(studio.video.finish.sheet_every);
             studio.runner.save_video(asset, *index, out, sheet);
         }
+        FilePurpose::FilmRenderOut { .. } => {
+            if let Some(out) = files.into_iter().next() {
+                films::render_file_picked(studio, out);
+            }
+        }
+        FilePurpose::FilmFrame { clip_id, start } => {
+            if let Some(f) = files.into_iter().next() {
+                films::file_picked(studio, Some(clip_id.clone()), *start, f);
+            }
+        }
+        FilePurpose::FilmRef => {
+            for f in files {
+                films::file_picked(studio, None, true, f);
+            }
+        }
         _ => {}
     }
 }
@@ -664,6 +725,8 @@ fn picker(ctx: &egui::Context, studio: &mut Studio) {
 /// "3D | Image | Music | Video" remembers Video for the next start too; leaving it pauses and drops the FFmpeg stream.
 pub(crate) fn leave(studio: &mut Studio, mode: Mode) {
     if mode != Mode::Video {
+        films::keep(studio);
+        studio.video.films.stop_playback();
         studio.video.play.pause_and_release();
     }
 }

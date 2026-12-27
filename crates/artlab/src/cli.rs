@@ -369,6 +369,12 @@ pub enum Command {
         #[command(subcommand)]
         cmd: VideoCmd,
     },
+    /// Films in the Video studio (docs/video-studio.md#films): longer, cohesive multi-shot films with shared look,
+    /// pinned @references, start/end frame chaining, multiple video/audio tracks and final video rendering.
+    Film {
+        #[command(subcommand)]
+        cmd: crate::film_cli::FilmCmd,
+    },
     /// Download or build one component (ids from `status`). Asks first unless --yes.
     Install {
         component: String,
@@ -1939,6 +1945,7 @@ fn run_command(cmd: Command, hidden: bool, runner: &Runner, rx: &mpsc::Receiver<
         Command::Music { cmd } => music(runner, rx, cmd)?,
         Command::Record { cmd } => crate::record_cli::run(runner, rx, cmd, hidden)?,
         Command::Video { cmd } => video(runner, rx, cmd)?,
+        Command::Film { cmd } => crate::film_cli::run(runner, rx, cmd, hidden)?,
         Command::Image {
             tool,
             prompt,

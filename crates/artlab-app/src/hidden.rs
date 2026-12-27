@@ -102,8 +102,16 @@ fn in_use(studio: &Studio, a: &Asset) -> bool {
     let style = a.record.as_ref().is_some_and(|i| {
         !i.style.trim().is_empty() && [Some(&r.form.style), m.form.style.as_ref()].into_iter().flatten().any(|s| s.trim() == i.style.trim())
     });
+    let film_in_use = id(v.films.open.as_deref())
+        || v.films.info.clips.iter().any(|c| id(c.asset.as_deref()) || c.file.as_deref().is_some_and(file))
+        || v.films.info.cast.iter().any(|r| id(r.asset.as_deref()) || file(&r.file))
+        || words(&v.films.info.look)
+        || words(&v.films.title)
+        || words(&v.films.new_title)
+        || v.films.renaming_track.as_ref().is_some_and(|(_, t)| words(t));
     shown
         || style
+        || film_in_use
         || m.player.state().file.as_deref().is_some_and(file)
         || v.play.frames.as_ref().is_some_and(|f| file(&f.file))
         || [&r.open, &r.playing, &r.first_song, &m.form.record].into_iter().any(|x| id(x.as_deref()))
@@ -155,6 +163,7 @@ fn clear(studio: &mut Studio, viewer: &mut ViewerState, ctx: &egui::Context) {
     m.records = crate::music_studio::RecordsState::new();
     let v = &mut studio.video;
     v.play.stop();
+    v.films = crate::video_studio::films::FilmsState::new();
     (v.form, v.edit, v.finish, v.shown, v.renaming, v.picking) = Default::default();
     studio.create = CreateForm::default();
     studio.gen_form = GenForm::new(&studio.runner.settings());
