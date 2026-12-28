@@ -122,7 +122,7 @@ fn header(ui: &mut egui::Ui, studio: &mut Studio, viewer: &mut ViewerState, a: &
 }
 
 /// "Generate · 1024×1024 · 20 steps · seed 42 · 1 min 45 s" from a picture's record.
-pub(super) fn summary(s: &serde_json::Value) -> String {
+pub(crate) fn summary(s: &serde_json::Value) -> String {
     let mut parts = Vec::new();
     if let Some(t) = s["tool"].as_str() {
         let mut c = t.chars();
@@ -500,7 +500,7 @@ fn tries(
                                 _ => "click: finish this one",
                             },
                         };
-                        let resp = resp.on_hover_text(format!("{seed} · {click} · right-click: open or move to the trash"));
+                        let resp = resp.on_hover_text(format!("{seed} · {click} · right-click for more"));
                         if resp.clicked() {
                             studio.pics.shown = Some((a.id.clone(), Some(*i)));
                         }

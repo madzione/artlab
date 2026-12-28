@@ -12,6 +12,7 @@ mod gallery;
 mod hidden;
 mod image_studio;
 mod mask_overlay;
+mod merge_split;
 mod meta_cache;
 mod music_studio;
 mod setup;

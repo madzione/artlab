@@ -478,6 +478,8 @@ pub struct Studio {
     pub upscale: u32,
     /// Waiting for the person to confirm a delete.
     pub delete_ask: Option<DeleteAsk>,
+    /// Merge, split, or move-version modal dialog.
+    pub merge_split: Option<crate::merge_split::Dialog>,
     pub assets_tab: AssetsTab,
     /// The right panel's grouping and search, shared by 3D and Image (docs/image-studio.md).
     pub gallery: crate::gallery::GalleryState,
@@ -703,6 +705,7 @@ impl Studio {
             rig_from: HashMap::new(),
             upscale: 2,
             delete_ask: None,
+            merge_split: None,
             assets_tab: AssetsTab::Assets,
             gallery: crate::gallery::GalleryState::default(),
             helper: None,
