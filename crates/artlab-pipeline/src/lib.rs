@@ -37,7 +37,7 @@ pub use artlab_engines::video::ffmpeg::{FinishSpec as FinishVideo, Probe as Vide
 pub use artlab_geo::studio::Margins;
 pub use steps::extract::{self, Click, ExtractJob, FindJob, Finds, Look, Thing};
 pub use steps::films::{self, RenderFilm};
-pub use steps::image_studio::{self, ImageJob, ImageTool, Studio, Transparency};
+pub use steps::image_studio::{self, ImageJob, ImageTool, SketchFollow, Studio, Transparency};
 pub use steps::music::{self, FinishMusic, MusicJob};
 pub use steps::records::{self, FileKind, Level, SaveRecord};
 pub use steps::seen::Made;

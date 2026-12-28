@@ -113,6 +113,8 @@ pub const ON_THING: Color32 = rgb(0x101114);
 pub const BACKDROP: Color32 = Color32::from_rgba_premultiplied(4, 4, 6, 185);
 /// Film stage backdrop (stays dark in both themes).
 pub const FILM_BG: Color32 = rgb(0x0C0C0E);
+/// Sketch pad sheet (always white paper, as Qwen-Image 2.1 reads sketches).
+pub const SKETCH_PAPER: Color32 = rgb(0xFFFFFF);
 /// Tint applied to live generation previews under progress text.
 pub const PREVIEW_TINT: Color32 = Color32::from_gray(200);
 /// Disk-use bar colours, distinguishable in order (downloads, own files, 3D, Image, Music, Video).

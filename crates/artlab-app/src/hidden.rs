@@ -121,6 +121,7 @@ fn in_use(studio: &Studio, a: &Asset) -> bool {
         || studio.edit.as_ref().is_some_and(|e| e.asset == a.id || file(&e.picture) || file(&e.first))
         || studio.fix.as_ref().is_some_and(|f| f.asset == a.id || file(&f.model))
         || studio.straighten.as_ref().is_some_and(|s| s.asset == a.id || file(&s.model))
+        || studio.merge_split.as_ref().is_some_and(|d| d.holds(&a.id))
         || studio.skin_forms.contains_key(&a.id)
         || studio.move_forms.contains_key(&a.id)
         || studio.prop_names.contains_key(&a.id)
@@ -139,7 +140,8 @@ fn in_use(studio: &Studio, a: &Asset) -> bool {
         || [&studio.create.description, &studio.gen_form.prompt, &p.form.prompt, &p.compose.sentence, &m.form.words, &v.form.words]
             .into_iter()
             .any(|w| words(w))
-        || p.form.draft.as_ref().is_some_and(|d| words(&d.prompt))
+        || p.form.sketch.base.as_deref().is_some_and(file)
+        || p.form.draft.as_ref().is_some_and(|d| words(&d.prompt) || d.sketch.base.as_deref().is_some_and(file))
         || m.form.draft.as_ref().is_some_and(|d| words(&d.words))
         || v.form.draft.as_ref().is_some_and(|d| words(&d.words))
 }
@@ -193,7 +195,7 @@ fn clear(studio: &mut Studio, viewer: &mut ViewerState, ctx: &egui::Context) {
     studio.split_reports.clear();
     studio.sheet_reports.clear();
     studio.meta.clear();
-    (studio.edit, studio.straighten, studio.delete_ask, studio.file_pick, studio.image_preview) = Default::default();
+    (studio.edit, studio.straighten, studio.delete_ask, studio.merge_split, studio.file_pick, studio.image_preview) = Default::default();
     studio.gallery.clear_words();
     studio.gallery.clear_caches();
     crate::state::follow_recipes(studio, None);
@@ -201,7 +203,10 @@ fn clear(studio: &mut Studio, viewer: &mut ViewerState, ctx: &egui::Context) {
     let lib = studio.runner.library();
     let gone: Vec<_> = studio.hidden.iter().map(|id| lib.dir(id)).collect();
     let found = lib.extract_work();
-    studio.textures.retain(|(file, _), _| !gone.iter().any(|d| file.starts_with(d)) && !file.starts_with(&found));
+    let sketches = lib.sketch_work();
+    studio
+        .textures
+        .retain(|(file, _), _| !gone.iter().any(|d| file.starts_with(d)) && !file.starts_with(&found) && !file.starts_with(&sketches));
     // Every text box's Undo still has the words.
     ctx.data_mut(|d| d.remove_by_type::<egui::text_edit::TextEditState>());
 

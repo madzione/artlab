@@ -121,7 +121,12 @@ pub fn image(s: &Settings, r: &Resolved, job: &ImageJob) -> Work {
     let asked = (job.width > 0 && job.height > 0).then_some((job.width, job.height));
     let (width, height) = match job.tool {
         ImageTool::Generate => {
-            let (w, h) = asked.unwrap_or((1024, 1024));
+            let (w, h) = asked.unwrap_or_else(|| {
+                job.sketch.as_deref().map_or((1024, 1024), |p| {
+                    let (sw, sh) = picture_size(Some(p));
+                    studio::working_size(sw, sh, image_studio::WORK_PIXELS)
+                })
+            });
             image_studio::fit_pixels(w, h)
         }
         ImageTool::Compose => {
@@ -149,7 +154,8 @@ pub fn image(s: &Settings, r: &Resolved, job: &ImageJob) -> Work {
         height,
         batch: if job.tool == ImageTool::Generate { job.batch.clamp(1, 8) } else { 1 },
         refs: match job.tool {
-            ImageTool::Generate | ImageTool::Redraw => 0,
+            ImageTool::Generate => u32::from(job.sketch.is_some()),
+            ImageTool::Redraw => 0,
             ImageTool::Edit => 1 + job.references.len() as u32,
             ImageTool::Compose => job.references.len() as u32,
             _ => 1,
@@ -642,7 +648,8 @@ fn image_from(rec: &Record, engine: String, model: String) -> Option<(Work, f64)
     let all = v["seconds_for_all"].as_f64()?;
     let tool = ImageTool::from_key(v["tool"].as_str()?)?;
     let refs = match tool {
-        ImageTool::Generate | ImageTool::Redraw => 0,
+        ImageTool::Generate => v["references"].as_array().map_or(0, |a| a.len() as u32),
+        ImageTool::Redraw => 0,
         ImageTool::Edit | ImageTool::Compose => v["references"].as_array()?.len() as u32,
         _ => 1,
     };
@@ -733,6 +740,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("p.png");
         image::RgbaImage::new(1024, 1024).save(&src).unwrap();
+        let sketched = image(&s, &r, &ImageJob { sketch: Some(src.clone()), ..job.clone() });
+        assert_ne!(base, sketched, "a sketch adds a reference image to the work key");
+        assert!(sketched.guess > base.guess);
         let redraw = image(&s, &r, &ImageJob { tool: ImageTool::Redraw, source: Some(src), strength: 0.3, ..job });
         assert_eq!(redraw.size, "2048×2048 ×1");
         assert!((redraw.guess - 272.0).abs() < 40.0, "{}", redraw.guess);

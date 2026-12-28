@@ -20,6 +20,10 @@ const STRIP: f32 = 96.0;
 pub(super) fn show(ui: &mut egui::Ui, studio: &mut Studio, viewer: &mut ViewerState, ctx: &egui::Context, rect: egui::Rect) {
     let area = rect.shrink2(vec2(20.0, 16.0));
     let Some((a, pic)) = shown(studio) else {
+        if studio.pics.tool == PicTool::Generate && studio.pics.form.sketch.on {
+            super::sketch::stage(ui, studio, ctx, None, None, None, area);
+            return;
+        }
         crate::ws::image::hint(ui, rect, "Describe a picture on the left and press Generate. Your pictures collect in the Gallery.");
         return;
     };
@@ -43,6 +47,9 @@ pub(super) fn show(ui: &mut egui::Ui, studio: &mut Studio, viewer: &mut ViewerSt
         PicTool::Extend => super::extend::stage(ui, studio, ctx, &a, pic.as_ref(), task.as_ref(), stage),
         PicTool::Extract => super::extract::stage(ui, studio, ctx, &a, pic.as_ref(), task.as_ref(), stage),
         PicTool::Finish => super::finish::stage(ui, studio, ctx, &a, pic.as_ref(), task.as_ref(), stage),
+        PicTool::Generate if studio.pics.form.sketch.on => {
+            super::sketch::stage(ui, studio, ctx, Some(&a), pic.as_ref(), task.as_ref(), stage)
+        }
         PicTool::Generate => picture(ui, studio, ctx, &a, pic.as_ref(), task.as_ref(), stage),
     }
     let strip = egui::Rect::from_min_max(egui::pos2(area.min.x, area.max.y - STRIP), area.max);
@@ -115,13 +122,16 @@ fn header(ui: &mut egui::Ui, studio: &mut Studio, viewer: &mut ViewerState, a: &
 }
 
 /// "Generate · 1024×1024 · 20 steps · seed 42 · 1 min 45 s" from a picture's record.
-pub(super) fn summary(s: &serde_json::Value) -> String {
+pub(crate) fn summary(s: &serde_json::Value) -> String {
     let mut parts = Vec::new();
     if let Some(t) = s["tool"].as_str() {
         let mut c = t.chars();
         parts.push(c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default());
     } else if let Some(m) = s["picture_model"].as_str() {
         parts.push(m.to_string());
+    }
+    if s["sketch_follow"].as_str().is_some() {
+        parts.push("sketch".into());
     }
     if let (Some(w), Some(h)) = (s["width"].as_u64(), s["height"].as_u64()) {
         parts.push(format!("{w}×{h}"));
@@ -490,7 +500,7 @@ fn tries(
                                 _ => "click: finish this one",
                             },
                         };
-                        let resp = resp.on_hover_text(format!("{seed} · {click} · right-click: open or move to the trash"));
+                        let resp = resp.on_hover_text(format!("{seed} · {click} · right-click for more"));
                         if resp.clicked() {
                             studio.pics.shown = Some((a.id.clone(), Some(*i)));
                         }

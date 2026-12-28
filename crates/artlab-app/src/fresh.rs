@@ -479,20 +479,26 @@ mod tests {
             (f.prompt, f.negative, f.as_version) = ("a fox".into(), Some("text".into()), true);
             (f.full, f.shape, f.steps, f.batch) = (true, 3, 50, 7);
             f.loras = vec![("x.safetensors".into(), 0.5)];
+            f.sketch.on = true;
+            f.sketch.base = Some(pic.clone());
+            f.sketch.follow = artlab_pipeline::SketchFollow::Close;
         };
         fill(&mut s);
         start_over(&mut s, &ctx, What::Inputs);
         let f = &s.pics.form;
         assert!(f.prompt.is_empty() && f.negative.is_none() && !f.as_version);
+        assert!(f.sketch.on && f.sketch.base.is_none() && f.sketch.follow == artlab_pipeline::SketchFollow::Close);
         assert_eq!((f.full, f.shape, f.steps, f.batch, f.loras.len()), (true, 3, 50, 7, 1));
         fill(&mut s);
         start_over(&mut s, &ctx, What::Settings);
         let f = &s.pics.form;
         assert_eq!((f.prompt.as_str(), f.as_version), ("a fox", true));
+        assert!(f.sketch.on && f.sketch.base.is_some() && f.sketch.follow == artlab_pipeline::SketchFollow::Balanced);
         assert_eq!((f.full, f.shape, f.steps, f.batch, f.loras.len()), (false, 0, 33, 2, 0));
         fill(&mut s);
         start_over(&mut s, &ctx, What::All);
         assert_eq!((s.pics.form.prompt.as_str(), s.pics.form.steps, s.pics.form.full), ("", 33, false));
+        assert!(!s.pics.form.sketch.on && s.pics.form.sketch.base.is_none());
         // Undo gives it back, and what was typed since isn't lost either.
         s.pics.form.prompt = "a wolf".into();
         undo(&mut s, &ctx);

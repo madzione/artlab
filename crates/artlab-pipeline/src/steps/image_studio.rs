@@ -97,6 +97,37 @@ impl ImageTool {
     }
 }
 
+/// How closely Image › Generate follows a sketch (docs/image-studio.md).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SketchFollow {
+    /// Follow the sketch's lines, shapes and placement closely.
+    Close,
+    /// Keep the sketch's composition and main shapes while rendering naturally.
+    #[default]
+    Balanced,
+    /// Use the sketch as a rough layout guide.
+    Loose,
+}
+
+impl SketchFollow {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Close => "close",
+            Self::Balanced => "balanced",
+            Self::Loose => "loose",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Option<Self> {
+        match s {
+            "close" => Some(Self::Close),
+            "balanced" => Some(Self::Balanced),
+            "loose" => Some(Self::Loose),
+            _ => None,
+        }
+    }
+}
+
 /// How a transparent picture is made (docs/image-studio.md#engine: Qwen's RGBA mode is soft at the edges on the
 /// person's weights, so a cut-out of a picture on a plain background is the default).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -138,6 +169,11 @@ pub struct ImageJob {
     /// Pictures in one run (Generate), each its own version.
     pub batch: u32,
     pub transparent: Transparency,
+    /// Generate: a sketch that guides the picture's layout and shapes. A `.json` beside it with the same stem
+    /// (the studio's drawn strokes) is kept with the result too.
+    pub sketch: Option<PathBuf>,
+    /// Generate: how closely to follow [`Self::sketch`].
+    pub sketch_follow: SketchFollow,
     /// Edit, Inpaint, Extend: the picture worked on.
     pub source: Option<PathBuf>,
     /// Edit: marks (RGBA, transparent where nothing is drawn), drawn into the picture the model reads.
@@ -195,6 +231,8 @@ impl Default for ImageJob {
             seed: None,
             batch: 1,
             transparent: Transparency::None,
+            sketch: None,
+            sketch_follow: SketchFollow::Balanced,
             source: None,
             marks: None,
             mark_names: Vec::new(),
@@ -236,11 +274,35 @@ pub const REDRAW_STRENGTH: f32 = 0.3;
 /// Extend: the picture as a reference at about 512² (a full-size one beside a big canvas pushes sd.cpp into
 /// streaming the weights, 48.8 s a step: docs/image-studio.md#engine).
 pub const EXTEND_REF_PIXELS: u64 = 512 * 512;
+/// Sketch-to-image reference pixel budgets: smaller budgets coarsen Qwen-Image 2.1's spatial VAE alignment
+/// so Balanced and Loose follow composition rather than tracing individual strokes.
+pub const SKETCH_BALANCED_REF_PIXELS: u32 = 512 * 512;
+pub const SKETCH_LOOSE_REF_PIXELS: u32 = 256 * 256;
 
 /// Qwen's own wording for a transparent picture (the model card, sd.cpp's Qwen-Image 2.1 guide).
 pub fn rgba_prompt(prompt: &str) -> String {
     let p = prompt.trim().trim_end_matches('.');
     format!("This is an RGBA image with transparency. {p}. The image has alpha channel and the background is transparent.")
+}
+
+/// Wording that tells Qwen-Image 2.1 to turn a reference sketch into a finished picture matching `prompt`.
+pub fn sketch_prompt(prompt: &str, follow: SketchFollow) -> String {
+    let p = prompt.trim().trim_end_matches('.');
+    match follow {
+        SketchFollow::Close => {
+            format!("Turn this sketch into a finished picture: {p}. Follow the sketch's lines, shapes, proportions and placement closely.")
+        }
+        SketchFollow::Balanced => {
+            format!(
+                "Turn this sketch into a finished picture: {p}. Keep the sketch's overall composition and main elements, refining proportions, perspective and details naturally."
+            )
+        }
+        SketchFollow::Loose => {
+            format!(
+                "Create a finished picture inspired loosely by the rough composition of this sketch: {p}. Use the sketch only as a loose starting idea for where major elements sit, freely reimagining shapes, proportions, perspective and details instead of tracing the sketch lines."
+            )
+        }
+    }
 }
 
 /// The words added when a picture is drawn to be cut out afterwards.
@@ -336,12 +398,17 @@ struct Prepared {
 
 fn prepare(job: &ImageJob, work: &Path, seed: u64, recipe: &Recipe) -> Result<Prepared> {
     ensure!(!job.prompt.trim().is_empty(), "Say what to draw first.");
-    let prompt = match (job.transparent, job.tool) {
-        (Transparency::Qwen, _) => rgba_prompt(&job.prompt),
+    let base_prompt = match (job.transparent, job.tool) {
         (Transparency::CutOut, ImageTool::Generate | ImageTool::Compose) => {
             format!("{}, {PLAIN_BACKGROUND}", job.prompt.trim().trim_end_matches('.'))
         }
         _ => job.prompt.trim().to_string(),
+    };
+    let sketched =
+        if job.tool == ImageTool::Generate && job.sketch.is_some() { sketch_prompt(&base_prompt, job.sketch_follow) } else { base_prompt };
+    let prompt = match job.transparent {
+        Transparency::Qwen => rgba_prompt(&sketched),
+        _ => sketched,
     };
     let mut req = ImageRequest {
         prompt,
@@ -390,8 +457,47 @@ fn prepare(job: &ImageJob, work: &Path, seed: u64, recipe: &Recipe) -> Result<Pr
     };
     match job.tool {
         ImageTool::Generate => {
-            let (w, h) = if job.width == 0 || job.height == 0 { (1024, 1024) } else { (job.width, job.height) };
-            (req.width, req.height) = fit_pixels(w, h);
+            if let Some(sketch) = &job.sketch {
+                let img = open_rgba(sketch)?;
+                let (w, h) = if job.width == 0 || job.height == 0 {
+                    studio::working_size(img.width(), img.height(), WORK_PIXELS)
+                } else {
+                    (job.width, job.height)
+                };
+                (req.width, req.height) = fit_pixels(w, h);
+                // Composite any transparency onto white paper so transparent line-art PNGs read cleanly,
+                // then soften and coarsen the reference according to `sketch_follow` so Qwen-Image 2.1
+                // doesn't lock onto crisp pixel lines when Loose or Balanced is chosen.
+                let flat = artlab_geo::sketch::on_paper(&img);
+                let conditioned = match job.sketch_follow {
+                    SketchFollow::Close => flat,
+                    SketchFollow::Balanced => artlab_geo::sketch::soften(&flat, 0.004, 0.85),
+                    SketchFollow::Loose => artlab_geo::sketch::soften(&flat, 0.012, 0.65),
+                };
+                let sketch_ref = work.join("image-sketch.png");
+                conditioned.save(&sketch_ref)?;
+                req.references = vec![sketch_ref];
+                req.ref_image_pixels = match job.sketch_follow {
+                    SketchFollow::Close => {
+                        if (req.width as u64) * (req.height as u64) > WORK_PIXELS {
+                            WORK_PIXELS as u32
+                        } else {
+                            0
+                        }
+                    }
+                    SketchFollow::Balanced => SKETCH_BALANCED_REF_PIXELS,
+                    SketchFollow::Loose => SKETCH_LOOSE_REF_PIXELS,
+                };
+                p.inputs.push(sketch.clone());
+                p.beside.push(("sketch.png", sketch.clone()));
+                let doc = sketch.with_extension("json");
+                if doc.is_file() {
+                    p.beside.push(("sketch.json", doc));
+                }
+            } else {
+                let (w, h) = if job.width == 0 || job.height == 0 { (1024, 1024) } else { (job.width, job.height) };
+                (req.width, req.height) = fit_pixels(w, h);
+            }
             req.batch = job.batch.clamp(1, 8);
         }
         ImageTool::Edit => {
@@ -717,6 +823,9 @@ pub async fn run(
             settings["drawn_width"] = p.request.width.into();
             settings["drawn_height"] = p.request.height.into();
         }
+        if job.tool == ImageTool::Generate && job.sketch.is_some() {
+            settings["sketch_follow"] = job.sketch_follow.key().into();
+        }
         let mut keys = vec!["qwen-image-2.1", "stable-diffusion.cpp"];
         if job.transparent == Transparency::CutOut {
             keys.push("ben3");
@@ -930,13 +1039,47 @@ mod tests {
         assert_eq!(p.request.references.len(), 1);
         assert_eq!(p.request.ref_image_pixels, 262144);
 
-        let redraw =
-            ImageJob { tool: ImageTool::Redraw, prompt: "x".into(), source: Some(src), strength: REDRAW_STRENGTH, ..Default::default() };
+        let redraw = ImageJob {
+            tool: ImageTool::Redraw,
+            prompt: "x".into(),
+            source: Some(src.clone()),
+            strength: REDRAW_STRENGTH,
+            ..Default::default()
+        };
         let p = prepare(&redraw, w, 5, &base()).unwrap();
         assert_eq!((p.request.width, p.request.height), (2016, 1216));
         assert!(p.request.init.is_some() && p.request.mask.is_none() && p.request.references.is_empty());
         assert_eq!(p.request.strength, REDRAW_STRENGTH);
         assert!(p.request.vae_tiling);
+
+        // Sketch to image: matches sketch aspect when no size is given, caps ref pixels at 2K, keeps sketch beside result.
+        let sketch = ImageJob {
+            tool: ImageTool::Generate,
+            prompt: "a red dragon on a cliff".into(),
+            sketch: Some(src.clone()),
+            sketch_follow: SketchFollow::Close,
+            batch: 2,
+            ..Default::default()
+        };
+        let p = prepare(&sketch, w, 5, &base()).unwrap();
+        assert_eq!((p.request.width, p.request.height, p.request.batch), (992, 608, 2));
+        assert_eq!(p.request.references.len(), 1);
+        assert_eq!(p.request.ref_image_pixels, 0);
+        assert!(p.request.prompt.contains("Turn this sketch into a finished picture: a red dragon on a cliff"));
+        assert!(p.request.prompt.contains("closely"));
+        assert_eq!(p.beside.len(), 1);
+        assert_eq!(p.beside[0].0, "sketch.png");
+
+        let sketch_2k = ImageJob { width: 2048, height: 2048, transparent: Transparency::CutOut, ..sketch.clone() };
+        let p = prepare(&sketch_2k, w, 5, &base()).unwrap();
+        assert_eq!(p.request.ref_image_pixels, WORK_PIXELS as u32);
+        assert!(p.request.prompt.contains(PLAIN_BACKGROUND));
+
+        let sketch_bal = prepare(&ImageJob { sketch_follow: SketchFollow::Balanced, ..sketch.clone() }, w, 5, &base()).unwrap();
+        assert_eq!(sketch_bal.request.ref_image_pixels, SKETCH_BALANCED_REF_PIXELS);
+        let sketch_loose = prepare(&ImageJob { sketch_follow: SketchFollow::Loose, ..sketch }, w, 5, &base()).unwrap();
+        assert_eq!(sketch_loose.request.ref_image_pixels, SKETCH_LOOSE_REF_PIXELS);
+        assert!(sketch_loose.request.prompt.contains("instead of tracing the sketch lines"));
     }
 
     #[test]

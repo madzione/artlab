@@ -5,7 +5,7 @@ studios; **Make 3D** sends any picture to the 3D studio.
 
 | Tool | Does | Command line |
 |---|---|---|
-| **Generate** | text to pictures: seven shapes, about 1 or 4 megapixels, transparent backgrounds | `image generate "…"` |
+| **Generate** | text or sketch to pictures: seven shapes, about 1 or 4 megapixels, transparent backgrounds | `image generate "…" [--sketch s.png]` |
 | **Edit** | changes a picture by a sentence, and by marks drawn on it | `image edit "…" --source P [--marks m.png]` |
 | **Inpaint** | redraws only a painted area | `image inpaint "…" --source P --mask m.png` |
 | **Compose** | up to ten pictures into one | `image compose "@knight in @tavern" --pictures a,b` |
@@ -16,12 +16,19 @@ studios; **Make 3D** sends any picture to the 3D studio.
 ## Working with it
 
 - **Versions.** Every result is a new version of the same picture; nothing is overwritten. A version picked in the strip becomes the one the tool works on, and
-  the marks or masks stay when the size is the same.
+  the marks or masks stay when the size is the same. Versions can be split into pictures of their own or moved between pictures, and separate pictures merged into
+  one ([studio-ui.md](studio-ui.md#merging-and-splitting)).
 - **A 3D asset's own picture is never changed** here. The first edit of one makes a new picture. Its own picture is changed in 3D › Picture.
 - **Leave out** is a field of its own. At guidance 1 and with Fast, the model has no negative pass, so the field is switched off.
 - **LoRAs** from the model folder can be switched on in Generate, Edit, Inpaint and Compose, each with a strength.
 - **Boards** are labels: one picture can be on several. Pictures come in by a button or by dropping them on the window.
 - **Improve wording**, **Change wording** and **Describe a picture** come from the prompt helper ([prompt-helper.md](prompt-helper.md)).
+
+### Generate from a sketch
+
+In Generate, **Guide with a sketch** opens a drawing pad on the canvas with a pen, straight line, box, circle (outline or filled), eraser, ten colours, undo/redo and a **Sketch · Result · Split** view once a picture is drawn. An existing sketch or line drawing can also be loaded from a file or the Library and drawn over.
+
+**Loose · Balanced · Close** (`--sketch-follow`) sets how tightly Qwen-Image 2.1 follows the sketch's layout and shapes: **Close** sends the crisp sketch at up to one megapixel, **Balanced** softens it lightly at 512², and **Loose** blurs it into rough massing at 256². The original sketch is kept beside each generated version (`picture-N.sketch.png` and `.sketch.json`), so **New version** brings it back for another pass.
 
 ### Edit with marks
 

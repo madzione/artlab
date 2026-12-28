@@ -52,7 +52,7 @@ The script sets these variables and starts the studio:
 | `ARTLAB_POINTER="x,y;x,y!"` | moves the pointer from second 3, a step every 1.5 s; `!` clicks, `*` right-clicks, `(` … `)` drags |
 | `ARTLAB_TYPE="words"` | types, then Enter; a tab goes to the next field |
 | `ARTLAB_SHOW=<glb>`, `ARTLAB_COMPARE=<glb>`, `ARTLAB_LOOK=clay\|wire\|normals`, `ARTLAB_ANGLE="<turn>,<tilt>[,<distance>]"`, `ARTLAB_BONES=1`, `ARTLAB_VIEWS_SIDE=right`, `ARTLAB_FIX_AT`, `ARTLAB_FIX_PATCH=1` | 3D |
-| `ARTLAB_GENERATE`, `ARTLAB_EDIT` + `_MARKS`, `ARTLAB_INPAINT` + `_MASK`, `ARTLAB_COMPOSE` + `_PICTURES`, `ARTLAB_EXTEND` + `_SHAPE`, `ARTLAB_EXTRACT="dog, ball"\|everything\|@x,y` + `_EXTRAS=complete,background`, `ARTLAB_FINISH` + `ARTLAB_SAVE_TO` | fill the Image forms |
+| `ARTLAB_GENERATE`, `ARTLAB_SKETCH=<png>\|1`, `ARTLAB_EDIT` + `_MARKS`, `ARTLAB_INPAINT` + `_MASK`, `ARTLAB_COMPOSE` + `_PICTURES`, `ARTLAB_EXTEND` + `_SHAPE`, `ARTLAB_EXTRACT="dog, ball"\|everything\|@x,y` + `_EXTRAS=complete,background`, `ARTLAB_FINISH` + `ARTLAB_SAVE_TO` | fill the Image forms |
 | `ARTLAB_MUSIC` + `_LYRICS`, `_SECONDS`, `_NAME`, `_VERSION`; `ARTLAB_RECORD=cover\|songs\|save` | Music |
 | `ARTLAB_VIDEO` + `_START`, `_SECONDS`, `_FULL` | Video |
 | `ARTLAB_HELPER_POPUP=wording\|change\|describe` | the prompt helper's menus |

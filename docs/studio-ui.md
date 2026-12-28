@@ -23,6 +23,17 @@ of date, and opens it.
 - **Nothing is faked.** A control without a working backend isn't there.
 - **Simple first.** *Create* takes a description or picture, a quality and "how far", and runs the whole chain. The workspaces have the detail.
 
+## Merging and splitting
+
+Pictures, songs and videos can be reorganized without regenerating them:
+
+- **Split a version.** Right-click any version in the Versions strip or tab to **Make vN its own picture/song/video**, or right-click a card in the Gallery for
+  **Split versions…** to move chosen versions into one new asset or split every version into its own (`artlab split <asset> <versions> [--name "…"] [--all]`).
+- **Move a version.** Right-click a version and pick **Move vN to another…** to transfer it into an existing asset of the same kind (`artlab split <asset> <versions> --into <target>`).
+- **Merge assets.** Right-click a card in the Gallery for **Merge into…** or **Merge with…** to combine one or more assets of the same kind into one asset's
+  versions (`artlab merge <target> <sources>…`). Boards combine, provenance paths and Music records update to follow the moved versions, and merging any hidden
+  asset hides the merged result too.
+
 ## Start over
 
 Every tool's header has **Start over**: it empties what was typed, picked and drawn and restores the defaults. The arrow beside it does one half, *Clear the

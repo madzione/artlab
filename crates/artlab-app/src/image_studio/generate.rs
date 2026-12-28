@@ -2,9 +2,10 @@
 //! One press is one batch: one picture asset, each picture a version, seeds in a row.
 
 use artlab_core::settings::SetModel;
-use artlab_pipeline::{ImageJob, ImageTool, Lora, Transparency, image_studio};
+use artlab_pipeline::{ImageJob, ImageTool, Lora, SketchFollow, Transparency, image_studio};
 use bevy_egui::egui;
 use egui::RichText;
+use std::path::PathBuf;
 
 use artlab_core::Want;
 use artlab_core::plan::Step;
@@ -81,6 +82,8 @@ pub struct GenerateForm {
     pub set_steps: (u32, u32),
     /// LoRA file (relative to the LoRA folder) → strength, for the ones switched on.
     pub loras: Vec<(String, f32)>,
+    /// Optional sketch guiding layout and shapes (drawn on the canvas or loaded from a file).
+    pub sketch: super::sketch::SketchState,
     /// The canvas's picture and version (as `PicsState::shown` names them) the form was last filled from: with New
     /// version the form follows the canvas, so picking another picture or version loads its settings.
     pub loaded: Option<(String, Option<usize>)>,
@@ -106,6 +109,7 @@ impl Default for GenerateForm {
             guidance: artlab_pipeline::image_studio::CFG_SCALE,
             set_steps: (image_studio::DRAFT_STEPS, image_studio::TURBO_STEPS),
             loras: Vec::new(),
+            sketch: super::sketch::SketchState::default(),
             loaded: None,
             draft: None,
         }
@@ -143,15 +147,24 @@ impl GenerateForm {
         let old = self.clone();
         *self = match what {
             What::All => fresh,
-            What::Inputs => Self { as_version: false, prompt: String::new(), negative: None, loaded: None, draft: None, ..old },
-            What::Settings => Self {
-                as_version: old.as_version,
-                prompt: old.prompt,
-                negative: old.negative,
-                loaded: old.loaded,
-                draft: old.draft,
-                ..fresh
-            },
+            What::Inputs => {
+                let mut sketch = old.sketch;
+                sketch.clear_inputs();
+                Self { as_version: false, prompt: String::new(), negative: None, sketch, loaded: None, draft: None, ..old }
+            }
+            What::Settings => {
+                let mut sketch = old.sketch;
+                sketch.reset_settings();
+                Self {
+                    as_version: old.as_version,
+                    prompt: old.prompt,
+                    negative: old.negative,
+                    sketch,
+                    loaded: old.loaded,
+                    draft: old.draft,
+                    ..fresh
+                }
+            }
         };
     }
 
@@ -194,6 +207,9 @@ impl GenerateForm {
         if let Some(seed) = s["seed"].as_u64() {
             self.seed = seed;
         }
+        if let Some(follow) = s["sketch_follow"].as_str().and_then(SketchFollow::from_key) {
+            self.sketch.follow = follow;
+        }
     }
 
     pub fn turbo(&self) -> bool {
@@ -217,7 +233,7 @@ pub(super) fn panel(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Context)
         studio,
         icon::SPARKLE,
         "Generate",
-        "Pictures from a description, drawn by Qwen-Image 2.1 on this machine. Each press makes a batch: one picture in the Gallery with a version per seed.",
+        "Pictures from a description or a sketch, drawn by Qwen-Image 2.1 on this machine. Each press makes a batch: one picture in the Gallery with a version per seed.",
         |ui, studio| form(ui, studio, ctx),
         footer,
     );
@@ -256,7 +272,9 @@ fn form(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Context) {
     let (std, quick) = f.set_steps;
     let live = !f.turbo() && f.guidance > 1.0;
     super::leave_out(ui, &mut f.negative, live);
+    super::sketch::section(ui, studio, ctx);
 
+    let f = &mut studio.pics.form;
     ui.add_space(6.0);
     let (w, h) = f.size();
     ui.horizontal(|ui| {
@@ -405,31 +423,34 @@ fn picture(ui: &mut egui::Ui, studio: &mut Studio) {
     }
     if let (Some((a, _)), true) = (&open, studio.pics.form.as_version) {
         ui.add_space(4.0);
-        let from = made_with(studio).map_or(" It wasn't drawn by Generate: describe the new version.".to_string(), |(n, _)| {
+        let from = made_with(studio).map_or(" It wasn't drawn by Generate: describe the new version.".to_string(), |(n, _, _)| {
             format!(" Filled in from v{n}: change the description.")
         });
         ui.label(theme::weak(format!("Adds versions to “{}”.{from}", crate::ui::truncate(&a.name, 40))));
     }
 }
 
-/// The record of the Generate picture behind the version on the canvas, and its number: that version when Generate
-/// drew it, else the nearest earlier one Generate drew (an edit's description is no picture's description).
-fn made_with(studio: &Studio) -> Option<(usize, serde_json::Value)> {
+/// The record of the Generate picture behind the version on the canvas, its number and file path: that version
+/// when Generate drew it, else the nearest earlier one Generate drew (an edit's description is no picture's description).
+fn made_with(studio: &Studio) -> Option<(usize, PathBuf, serde_json::Value)> {
     let (a, file) = super::shown(studio)?;
     let step = a.step(Step::Picture)?;
     let lib = studio.runner.library();
     let at = file?.0;
     (0..=at).rev().find_map(|i| {
-        let rec = Record::read(&lib.abs(&a, step.versions.get(i)?))?;
-        (rec.settings["tool"].as_str() == Some(ImageTool::Generate.key())).then(|| (step.number(i), rec.settings))
+        let path = lib.abs(&a, step.versions.get(i)?);
+        let rec = Record::read(&path)?;
+        (rec.settings["tool"].as_str() == Some(ImageTool::Generate.key())).then(|| (step.number(i), path, rec.settings))
     })
 }
 
 /// Fill the form from the canvas's picture (the seed mode stays as it is).
 fn load_shown(studio: &mut Studio) {
-    if let Some((_, s)) = made_with(studio) {
+    if let Some((_, path, s)) = made_with(studio) {
         crate::setup::restore_set(studio, SetModel::QwenImage, s["model_set"].as_str());
         studio.pics.form.take(&s);
+        let follow = s["sketch_follow"].as_str().and_then(SketchFollow::from_key);
+        studio.pics.form.sketch.load_version(&path, follow);
     }
     studio.pics.form.loaded = studio.pics.shown.clone();
 }
@@ -438,9 +459,9 @@ fn load_shown(studio: &mut Studio) {
 /// see the same picture; else new seeds). A description typed for a new picture and not drawn yet is put aside first.
 pub(super) fn to_version(studio: &mut Studio, same_seed: bool) {
     if !studio.pics.form.as_version {
-        let made = made_with(studio).and_then(|(_, s)| s["typed"].as_str().or(s["prompt"].as_str()).map(str::to_string));
+        let made = made_with(studio).and_then(|(_, _, s)| s["typed"].as_str().or(s["prompt"].as_str()).map(str::to_string));
         let f = &mut studio.pics.form;
-        if !f.prompt.trim().is_empty() && made.as_deref().map(str::trim) != Some(f.prompt.trim()) {
+        if (!f.prompt.trim().is_empty() && made.as_deref().map(str::trim) != Some(f.prompt.trim())) || f.sketch.active() {
             f.draft = Some(Box::new(GenerateForm { draft: None, loaded: None, ..f.clone() }));
         }
     }
@@ -517,9 +538,11 @@ fn footer(ui: &mut egui::Ui, studio: &mut Studio) {
         Some((_, name)) => format!("{note} · versions of “{}”", crate::ui::truncate(&name, 20)),
         None => note,
     };
+    let note = if f.sketch.active() { format!("{note} · from sketch") } else { note };
     crate::ws::footer_note(ui, &note);
     let ready = !f.prompt.trim().is_empty() && crate::ui::qwen_ready(studio);
-    let est = studio.runner.estimate_image(&job(studio, 0));
+    // Estimate without disk I/O: timing only needs `sketch.is_some()` when width and height are known.
+    let est = studio.runner.estimate_image(&job(studio, 0, f.sketch.active().then(PathBuf::new)));
     if crate::ui::run_button(ui, &format!("Generate {n}"), est, ready).clicked() {
         run(studio);
     }
@@ -530,7 +553,7 @@ fn plural(n: u32) -> &'static str {
 }
 
 /// The form's batch as a job.
-fn job(studio: &Studio, seed: u64) -> ImageJob {
+fn job(studio: &Studio, seed: u64, sketch: Option<PathBuf>) -> ImageJob {
     let f = &studio.pics.form;
     let (width, height) = f.size();
     let mut job = ImageJob {
@@ -545,6 +568,8 @@ fn job(studio: &Studio, seed: u64) -> ImageJob {
         seed: Some(seed),
         batch: f.batch,
         transparent: f.transparent,
+        sketch,
+        sketch_follow: f.sketch.follow,
         loras: picked_loras(&f.loras),
         ..Default::default()
     };
@@ -558,10 +583,27 @@ pub(super) fn run(studio: &mut Studio) {
     let into = target(studio).map(|(id, _)| id);
     let f = &studio.pics.form;
     let seed = if f.fixed_seed { f.seed } else { random_seed() % 1_000_000 };
-    match studio.runner.image(into.as_deref(), job(studio, seed)) {
+    let sketch = if f.sketch.active() {
+        let (w, h) = f.size();
+        let dir = studio.runner.library().sketch_work();
+        match f.sketch.export(&dir, w, h) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                studio.toast(format!("Couldn't render the sketch: {e:#}"), true);
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    let with_sketch = sketch.is_some();
+    match studio.runner.image(into.as_deref(), job(studio, seed, sketch)) {
         Ok((asset, _)) => {
             if studio.pics.form.fixed_seed {
                 studio.pics.form.seed += studio.pics.form.batch as u64;
+            }
+            if with_sketch {
+                studio.pics.form.sketch.view = super::sketch::SketchView::Result;
             }
             studio.refresh_assets();
             super::show_picture(studio, &asset.id, None);

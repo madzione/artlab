@@ -273,6 +273,10 @@ impl Library {
         self.vault.as_ref().is_some_and(|v| v.has(id))
     }
 
+    pub(crate) fn vault_ref(&self) -> Option<&Vault> {
+        self.vault.as_deref()
+    }
+
     /// Where work and logs that belong to no asset go: the library, or the encrypted folder for hidden work.
     fn shared(&self) -> &Path {
         match self.open_vault() {
@@ -294,6 +298,11 @@ impl Library {
     /// What was found in pictures (Image › Extract): masks, by search.
     pub fn extract_work(&self) -> PathBuf {
         self.shared().join(".work").join("extract")
+    }
+
+    /// Rendered sketches queued from Image › Generate before their version is written.
+    pub fn sketch_work(&self) -> PathBuf {
+        self.shared().join(".work").join("sketch")
     }
 
     fn discard(&self, path: &Path) -> Result<PathBuf> {

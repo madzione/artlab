@@ -400,18 +400,7 @@ pub fn grid(ui: &mut egui::Ui, studio: &mut Studio, viewer: &mut ViewerState, ct
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 for (a, pic) in row {
-                    card(
-                        ui,
-                        studio,
-                        viewer,
-                        ctx,
-                        a,
-                        pic.as_ref(),
-                        w,
-                        open.as_deref() == Some(a.id.as_str()),
-                        &all_boards,
-                        covers.get(&a.id),
-                    );
+                    card(ui, studio, viewer, ctx, a, pic.as_ref(), w, open.as_deref(), &all_boards, covers.get(&a.id));
                 }
             });
             ui.add_space(gap);
@@ -428,10 +417,11 @@ fn card(
     a: &Asset,
     pic: Option<&PathBuf>,
     w: f32,
-    open: bool,
+    open_id: Option<&str>,
     all_boards: &[String],
     record_cover: Option<&PathBuf>,
 ) {
+    let open = open_id == Some(a.id.as_str());
     let (r, resp) = ui.allocate_exact_size(vec2(w, w + 38.0), Sense::click());
     ui.painter().rect_filled(r, 10, if resp.hovered() { *CARD_HI } else { *CARD });
     let img = egui::Rect::from_min_size(r.min + vec2(4.0, 4.0), vec2(w - 8.0, w - 8.0));
@@ -687,6 +677,7 @@ fn card(
             hide = true;
             ui.close();
         }
+        crate::merge_split::card_menu_items(ui, studio, a, open_id, busy);
         ui.separator();
         ui.label(theme::weak("On boards"));
         for b in all_boards {

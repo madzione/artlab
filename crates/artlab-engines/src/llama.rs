@@ -144,7 +144,21 @@ pub fn parse_rewrite(answer: &str) -> Result<Rewrite> {
     let v: Value = serde_json::from_str(raw)
         .or_else(|_| serde_json::from_str(&raw.replace(['\n', '\r'], " ")))
         .with_context(|| format!("reading the helper's answer {raw}"))?;
-    let prompt = v["rewritten_prompt"].as_str().unwrap_or("").trim().to_string();
+    let prompt = v["rewritten_prompt"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        // At temperature 1.0 a quantized helper occasionally typos the key (e.g. "rewired_prompt").
+        .or_else(|| {
+            v.as_object()?.iter().find_map(|(k, val)| {
+                let k = k.to_ascii_lowercase();
+                (k.contains("prompt") && !k.contains("negative") && !k.contains("original") && !k.contains("input"))
+                    .then(|| val.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                    .flatten()
+            })
+        })
+        .unwrap_or("")
+        .to_string();
     if prompt.is_empty() {
         bail!("the helper gave no rewritten_prompt");
     }
@@ -427,8 +441,11 @@ mod tests {
         assert_eq!((r.ratio, r.follow), (None, Some(2)));
         let r = parse_rewrite("{\"rewritten_prompt\": \"Two lines\nof words.\", \"wh_ratio\": \"1:1\"}").unwrap();
         assert_eq!(r.prompt, "Two lines of words.");
+        let r = parse_rewrite(r#"{"rewired_prompt": "Cyberpunk sewer.", "wh_ratio": "16:9"}"#).unwrap();
+        assert_eq!((r.prompt.as_str(), r.ratio.as_deref()), ("Cyberpunk sewer.", Some("16:9")));
         assert!(parse_rewrite("no json here").is_err());
         assert!(parse_rewrite(r#"{"wh_ratio": "1:1"}"#).is_err());
+        assert!(parse_rewrite(r#"{"negative_prompt": "blurry", "wh_ratio": "1:1"}"#).is_err());
     }
 
     #[test]

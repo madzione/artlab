@@ -478,6 +478,8 @@ pub struct Studio {
     pub upscale: u32,
     /// Waiting for the person to confirm a delete.
     pub delete_ask: Option<DeleteAsk>,
+    /// Merge, split, or move-version modal dialog.
+    pub merge_split: Option<crate::merge_split::Dialog>,
     pub assets_tab: AssetsTab,
     /// The right panel's grouping and search, shared by 3D and Image (docs/image-studio.md).
     pub gallery: crate::gallery::GalleryState,
@@ -582,6 +584,8 @@ pub enum FilePurpose {
     SaveAs { src: PathBuf, name: String, filter: (&'static str, &'static [&'static str]) },
     /// Image › Inpaint: a mask PNG to bring in.
     LoadMask,
+    /// Image › Generate: a sketch picture to bring in.
+    LoadSketch,
     /// Image › Extract: the folder these pictures go into, and what each is called there (without an ending).
     SavePictures(Vec<(PathBuf, String)>),
     /// Image › Compose: a picture file to add.
@@ -716,6 +720,7 @@ impl Studio {
             rig_from: HashMap::new(),
             upscale: 2,
             delete_ask: None,
+            merge_split: None,
             assets_tab: AssetsTab::Assets,
             gallery: crate::gallery::GalleryState::default(),
             helper: None,
@@ -806,6 +811,16 @@ impl Studio {
             Ok("music") => s.mode = Mode::Music,
             Ok("video") => s.mode = Mode::Video,
             _ => {}
+        }
+        // `ARTLAB_SKETCH=<png>` (or `1` for an empty pad) opens Image › Generate with Sketch switched on.
+        if let Ok(sketch) = std::env::var("ARTLAB_SKETCH") {
+            (s.mode, s.pics.tool) = (Mode::Image, crate::image_studio::PicTool::Generate);
+            let p = PathBuf::from(&sketch);
+            if p.is_file() {
+                crate::image_studio::sketch::load_file(&mut s, p);
+            } else {
+                s.pics.form.sketch.on = true;
+            }
         }
         // `ARTLAB_GENERATE="…"` starts Image › Generate with these words (a batch of one; screenshots of the live preview).
         if let Ok(words) = std::env::var("ARTLAB_GENERATE") {

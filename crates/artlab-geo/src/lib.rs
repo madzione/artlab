@@ -25,6 +25,7 @@ pub mod remesh;
 pub mod retarget;
 pub mod rig;
 pub mod sheet;
+pub mod sketch;
 pub mod spot_fix;
 pub mod studio;
 pub mod textures;
