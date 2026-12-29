@@ -930,8 +930,12 @@ fn timeline(ui: &mut egui::Ui, studio: &mut Studio, r: Rect) {
                         ui.painter().rect_stroke(gr, 7, Stroke::new(1.0, *EDGE), StrokeKind::Inside);
                         let top_b = Rect::from_min_max(gr.min + vec2(4.0, 4.0), pos2(gr.max.x - 4.0, gr.center().y - 2.0));
                         let bot_b = Rect::from_min_max(pos2(gr.min.x + 4.0, gr.center().y + 2.0), gr.max - vec2(4.0, 4.0));
-                        let r1 = ui.interact(top_b, ui.id().with("ghost-cont"), Sense::click());
-                        let r2 = ui.interact(bot_b, ui.id().with("ghost-next"), Sense::click());
+                        let r1 = ui
+                            .interact(top_b, ui.id().with("ghost-cont"), Sense::click())
+                            .on_hover_text("Continue seamlessly from the previous shot's last frame");
+                        let r2 = ui
+                            .interact(bot_b, ui.id().with("ghost-next"), Sense::click())
+                            .on_hover_text("Add a fresh new shot (does not start from the previous shot's last frame)");
                         ui.painter().rect_filled(top_b, 5, if r1.hovered() { *CARD_HI } else { *PICKED });
                         ui.painter().text(top_b.center(), Align2::CENTER_CENTER, "+ Continue", theme::medium(10.5), *ACCENT);
                         ui.painter().rect_filled(bot_b, 5, if r2.hovered() { *CARD_HI } else { *CARD });
@@ -940,7 +944,7 @@ fn timeline(ui: &mut egui::Ui, studio: &mut Studio, r: Rect) {
                             append_mode = Some(if story_indices.is_empty() { ShotGenMode::Text } else { ShotGenMode::Continue });
                         }
                         if r2.clicked() {
-                            append_mode = Some(ShotGenMode::Frames);
+                            append_mode = Some(ShotGenMode::Text);
                         }
                     }
 
@@ -1440,7 +1444,7 @@ fn timeline_toolbar(ui: &mut egui::Ui, studio: &mut Studio, r: Rect) {
             let has_shots = !studio.video.films.info.story_shot_indices().is_empty();
             if ui
                 .add(egui::Button::new(RichText::new("+ Continue scene").font(theme::medium(11.5)).color(*ACCENT)).fill(*PICKED))
-                .on_hover_text("Append a shot that continues seamlessly from the last shot")
+                .on_hover_text("Append a shot that continues seamlessly from the last shot's final frame")
                 .clicked()
             {
                 let mode = if has_shots { ShotGenMode::Continue } else { ShotGenMode::Text };
@@ -1449,8 +1453,12 @@ fn timeline_toolbar(ui: &mut egui::Ui, studio: &mut Studio, r: Rect) {
                 studio.video.films.tab = FilmTab::Shot;
                 keep(studio);
             }
-            if ui.small_button("+ Next (last frame)").clicked() {
-                let id = studio.video.films.info.add_planned_shot(ShotGenMode::Frames, None, "", 5.0);
+            if ui
+                .small_button("+ Next shot")
+                .on_hover_text("Append a fresh new shot using the film's look (does not start from the previous shot's last frame)")
+                .clicked()
+            {
+                let id = studio.video.films.info.add_planned_shot(ShotGenMode::Text, None, "", 5.0);
                 select_single_clip(&mut studio.video.films, Some(id));
                 studio.video.films.tab = FilmTab::Shot;
                 keep(studio);

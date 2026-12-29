@@ -51,7 +51,7 @@ impl ShotGenMode {
     pub fn sub(self) -> &'static str {
         match self {
             Self::Text => "Words + film's shared look",
-            Self::Frames => "Anchor to prev shot or still",
+            Self::Frames => "Pick a start and/or end picture",
             Self::References => "Same @cast, place & voice",
             Self::Continue => "Seamless continuation",
         }
@@ -769,8 +769,7 @@ impl FilmInfo {
             }
             None => format!("Shot {n}"),
         };
-        let start_frame =
-            if matches!(mode, ShotGenMode::Frames | ShotGenMode::Continue) && prev.is_some() { Some(FrameSource::PrevLast) } else { None };
+        let start_frame = if mode == ShotGenMode::Continue && prev.is_some() { Some(FrameSource::PrevLast) } else { None };
         let refs = if mode == ShotGenMode::References { self.cast.iter().take(2).map(|r| r.tag.clone()).collect() } else { Vec::new() };
         let transition = if mode == ShotGenMode::Continue { Transition::Cut } else { Transition::Crossfade };
         let trans_dur = if transition == Transition::Cut { 0.0 } else { 0.4 };
@@ -1040,8 +1039,9 @@ mod tests {
         let s3 = info.add_planned_shot(ShotGenMode::Continue, None, "Dragon hops up", 4.8);
         assert_eq!(info.story_shot_indices().len(), 3);
         assert_eq!(info.clips[1].start, 5.0);
-        assert_eq!(info.clips[1].start_frame, Some(FrameSource::PrevLast));
+        assert_eq!(info.clips[1].start_frame, None);
         assert_eq!(info.clips[2].start, 10.2);
+        assert_eq!(info.clips[2].start_frame, Some(FrameSource::PrevLast));
         assert_eq!(info.clips[2].transition, Transition::Cut);
         assert!((info.duration() - 15.0).abs() < 1e-6);
 

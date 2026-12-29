@@ -180,8 +180,7 @@ fn film_tab(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Context) {
         theme::section(ui, &format!("Story sequence ({} · {})", shots.len(), clock(studio.video.films.info.duration())));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.small_button(format!("{} Shot", icon::PLUS)).on_hover_text("Add a new shot to the timeline").clicked() {
-                let mode = if shots.is_empty() { ShotGenMode::Text } else { ShotGenMode::Frames };
-                let id = studio.video.films.info.add_planned_shot(mode, None, "", 5.0);
+                let id = studio.video.films.info.add_planned_shot(ShotGenMode::Text, None, "", 5.0);
                 select_single_clip(&mut studio.video.films, Some(id));
                 studio.video.films.tab = FilmTab::Shot;
                 keep(studio);
@@ -453,11 +452,14 @@ fn shot_tab(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Context) {
     }
     if next_mode != cur_mode {
         let c = &mut studio.video.films.info.clips[clip_idx];
-        c.gen_mode = next_mode;
-        if matches!(next_mode, ShotGenMode::Frames | ShotGenMode::Continue) && c.start_frame.is_none() && prev_shot.is_some() {
-            c.start_frame = Some(FrameSource::PrevLast);
+        if cur_mode == ShotGenMode::Continue && matches!(c.start_frame, Some(FrameSource::PrevLast)) {
+            c.start_frame = None;
         }
+        c.gen_mode = next_mode;
         if next_mode == ShotGenMode::Continue {
+            if prev_shot.is_some() {
+                c.start_frame = Some(FrameSource::PrevLast);
+            }
             c.transition = Transition::Cut;
             c.trans_dur = 0.0;
         }

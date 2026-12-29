@@ -1664,4 +1664,32 @@ mod tests {
         assert!((after_left.start - 2.0).abs() < 1e-6, "TrimLeft must not pull before trim_in=0, got start={}", after_left.start);
         assert!(after_left.trim_in.abs() < 1e-6);
     }
+
+    #[test]
+    fn next_shot_does_not_chain_prev_last_frame_unlike_continue() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut studio = test_studio(dir.path());
+        create_new(&mut studio, "Continue vs Next Shot");
+
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        run_frame(&ctx, &mut studio, Vec::new());
+
+        // Layout on 1600x960: canvas_x0 = 609; opening shot is 5s @ 34 px/s => ends at 609 + 170 = 779.
+        // Ghost card starts at gx = 779 + 8 = 787, width = 118 (center x = 846).
+        // V1 lane y = 503 + 58 = 561..635; ghost rect y = 567..629 (center y = 598).
+        // Top button ("+ Continue"): y = 571..596 (center 583). Bottom button ("+ Next shot"): y = 600..625 (center 612).
+        click_at(&ctx, &mut studio, egui::pos2(846.0, 612.0));
+        assert_eq!(studio.video.films.info.story_shot_indices().len(), 2);
+        let next_shot = &studio.video.films.info.clips[studio.video.films.info.story_shot_indices()[1]];
+        assert_eq!(next_shot.gen_mode, ShotGenMode::Text, "+ Next shot must create a fresh Text shot");
+        assert_eq!(next_shot.start_frame, None, "+ Next shot must NOT start from the previous clip's last frame");
+
+        // Now click "+ Continue" on the ghost card after Shot 2 (ends at 10s => gx = 609 + 340 + 8 = 957, center x = 1016).
+        click_at(&ctx, &mut studio, egui::pos2(1016.0, 583.0));
+        assert_eq!(studio.video.films.info.story_shot_indices().len(), 3);
+        let cont_shot = &studio.video.films.info.clips[studio.video.films.info.story_shot_indices()[2]];
+        assert_eq!(cont_shot.gen_mode, ShotGenMode::Continue, "+ Continue must create a Continue shot");
+        assert_eq!(cont_shot.start_frame, Some(FrameSource::PrevLast), "+ Continue must anchor to the previous shot's last frame");
+    }
 }
