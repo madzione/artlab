@@ -52,6 +52,11 @@ impl FilmPreviewCache {
         }
     }
 
+    /// Probed video duration in seconds for `path`, if already decoded/probed.
+    pub(crate) fn duration(&self, path: &Path) -> Option<f64> {
+        self.entries.get(path).map(|e| e.frames.seconds).filter(|&s| s.is_finite() && s > 0.05)
+    }
+
     /// Drop active FFmpeg child processes while leaving cached frame metadata alone.
     pub(crate) fn release_streams(&mut self) {
         for e in self.entries.values_mut() {

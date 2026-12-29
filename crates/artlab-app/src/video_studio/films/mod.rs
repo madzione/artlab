@@ -107,6 +107,8 @@ pub struct ClipDrag {
     pub start_x: f32,
     pub orig_start: f64,
     pub orig_dur: f64,
+    /// Real source media duration in seconds (None for titles, pictures, planned shots, or unknown).
+    pub source_dur: Option<f64>,
     /// Original `(clip_id, start, duration, trim_in)` of every clip moving/trimming with this drag.
     pub group_orig: Vec<(String, f64, f64, f64)>,
 }
@@ -345,7 +347,7 @@ pub(crate) fn clip_wave(studio: &Studio, clip: &artlab_core::films::FilmClip) ->
 }
 
 /// Real source media duration in seconds for `clip`, if it has a finite backing audio/video file.
-/// Reads only cached metadata / async-decoded audio waves (zero per-frame blocking I/O).
+/// Reads only cached metadata / async-decoded audio waves and video probes (zero per-frame blocking I/O).
 pub(crate) fn clip_source_duration(studio: &mut Studio, clip: &artlab_core::films::FilmClip) -> Option<f64> {
     if matches!(clip.kind, ClipKind::Picture | ClipKind::Title) || clip.is_planned() {
         return None;
@@ -356,6 +358,11 @@ pub(crate) fn clip_source_duration(studio: &mut Studio, clip: &artlab_core::film
         && w.duration > 0.05
     {
         return Some(w.duration);
+    }
+    if clip.kind == ClipKind::Shot
+        && let Some(d) = studio.video.films.preview.duration(&path)
+    {
+        return Some(d);
     }
     studio.meta.record(&path).and_then(|r| r.settings["seconds"].as_f64()).filter(|&s| s.is_finite() && s > 0.05)
 }
@@ -1501,5 +1508,160 @@ mod tests {
         add_asset_to_film(&mut studio, &song);
         let clip = studio.video.films.info.clips.iter().find(|c| c.kind == ClipKind::Music).expect("music clip added");
         assert!((clip.duration - 135.4).abs() < 0.15, "expected real 135.4s duration, got {}", clip.duration);
+    }
+
+    #[test]
+    fn source_end_state_and_magnetic_snap_cover_within_end_past_and_looped() {
+        use timeline::{SourceEndState, snap_trim_right_duration, source_end_state};
+
+        // 120s source, trimmed 10s in => 110s available.
+        assert_eq!(source_end_state(45.0, 10.0, 120.0, false), SourceEndState::Within { avail: 110.0 });
+        assert_eq!(source_end_state(110.0, 10.0, 120.0, false), SourceEndState::AtEnd { avail: 110.0 });
+        match source_end_state(118.5, 10.0, 120.0, false) {
+            SourceEndState::PastEnd { avail, over } => {
+                assert!((avail - 110.0).abs() < 1e-6);
+                assert!((over - 8.5).abs() < 1e-6);
+            }
+            other => panic!("expected PastEnd, got {other:?}"),
+        }
+
+        // Looped 30s source extended to 60s (exact 2nd seam) and 75s (mid 3rd pass).
+        assert_eq!(source_end_state(60.0, 0.0, 30.0, true), SourceEndState::Looped { src_dur: 30.0, avail: 30.0, loops: 2, on_seam: true });
+        assert_eq!(
+            source_end_state(75.0, 0.0, 30.0, true),
+            SourceEndState::Looped { src_dur: 30.0, avail: 30.0, loops: 3, on_seam: false }
+        );
+
+        // Magnetic snap at 34 px/s (~0.29s snap window): snaps within window, passes freely outside.
+        assert!((snap_trim_right_duration(109.85, 10.0, Some(120.0), false, 34.0) - 110.0).abs() < 1e-6);
+        assert!((snap_trim_right_duration(110.2, 10.0, Some(120.0), false, 34.0) - 110.0).abs() < 1e-6);
+        assert!((snap_trim_right_duration(112.0, 10.0, Some(120.0), false, 34.0) - 112.0).abs() < 1e-6);
+        // Looped snap onto 2nd loop seam (60.0s).
+        assert!((snap_trim_right_duration(59.85, 0.0, Some(30.0), true, 34.0) - 60.0).abs() < 1e-6);
+        // Finite-less clip (Title/Picture) never snaps.
+        assert!((snap_trim_right_duration(19.8, 0.0, None, false, 34.0) - 19.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn resizing_audio_clip_snaps_to_source_end_and_renders_end_indicators() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut studio = test_studio(dir.path());
+        create_new(&mut studio, "Resize End Test");
+
+        // Create a 10.0s music asset, add it, and trim its initial duration to 5.0s at start=2.0s.
+        let lib = studio.runner.library();
+        let mut song = lib.create(artlab_core::Have::Idea, Want::Music, "Cue", "ambient pad", 1, vec![Step::Music]).unwrap();
+        let rel = lib.next_version_path(&song, Step::Music, ".wav");
+        let wav_path = lib.abs(&song, &rel);
+        artlab_core::sound::Sound { rate: 48_000, channels: 2, samples: vec![0.2; 4800] }.write(&wav_path, 16, &[]).unwrap();
+        artlab_core::provenance::Record::new(
+            "music",
+            "test",
+            artlab_core::provenance::FileRef::of(&wav_path).unwrap(),
+            &[],
+            serde_json::json!({ "seconds": 10.0 }),
+        )
+        .write()
+        .unwrap();
+        lib.set_step(&mut song, Step::Music, artlab_core::StepState::Done, Some(rel), Some(1.0)).unwrap();
+        studio.refresh_assets();
+
+        add_asset_to_film(&mut studio, &song);
+        let clip_id = studio.video.films.info.clips.iter().find(|c| c.kind == ClipKind::Music).unwrap().id.clone();
+        {
+            let c = studio.video.films.info.clips.iter_mut().find(|c| c.id == clip_id).unwrap();
+            c.start = 2.0;
+            c.duration = 5.0;
+            c.trim_in = 0.0;
+        }
+        let px = studio.video.films.px_per_sec; // 34.0 px/s
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        run_frame(&ctx, &mut studio, Vec::new());
+
+        // Layout on 1600x960:
+        // stage area x=384, headers=224 + 1px line => canvas_r.min.x = 609.
+        // Tracks: V2(58) + V1(74) + div(5) + A1(58) + A2(58) + A3(58) starting at y = 503.
+        // A3 lane y = 503 + 58 + 74 + 5 + 58 + 58 = 756..814 (center y = 785).
+        // Clip spans x = 609 + 2*34 = 677 .. 609 + 7*34 = 847. Right trim handle is at x = 844, y = 785.
+        let canvas_x0 = 609.0f32;
+        let a3_y = 785.0f32;
+        let right_edge = egui::pos2(canvas_x0 + 7.0 * px - 3.0, a3_y);
+        // Drag right by +4.85s (to 9.85s, within magnetic snap of 10.0s source end).
+        let near_end = egui::pos2(right_edge.x + 4.85 * px, a3_y);
+        run_frame(&ctx, &mut studio, vec![egui::Event::PointerMoved(right_edge)]);
+        run_frame(
+            &ctx,
+            &mut studio,
+            vec![
+                egui::Event::PointerMoved(right_edge),
+                egui::Event::PointerButton {
+                    pos: right_edge,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        run_frame(&ctx, &mut studio, vec![egui::Event::PointerMoved(near_end)]);
+        assert!(studio.video.films.drag.is_some(), "right handle drag should be active");
+        let dur_snapped = studio.video.films.info.clips.iter().find(|c| c.id == clip_id).unwrap().duration;
+        assert!((dur_snapped - 10.0).abs() < 1e-6, "dragging near 10s source end must snap to 10.0s, got {dur_snapped}");
+
+        // Continue dragging past the end (+7.0s => 12.0s) to exercise PastEnd hatch & warning indicator.
+        let past_end = egui::pos2(right_edge.x + 7.0 * px, a3_y);
+        run_frame(&ctx, &mut studio, vec![egui::Event::PointerMoved(past_end)]);
+        let dur_past = studio.video.films.info.clips.iter().find(|c| c.id == clip_id).unwrap().duration;
+        assert!((dur_past - 12.0).abs() < 0.15, "dragging past snap window should extend to ~12.0s, got {dur_past}");
+
+        run_frame(
+            &ctx,
+            &mut studio,
+            vec![
+                egui::Event::PointerMoved(past_end),
+                egui::Event::PointerButton {
+                    pos: past_end,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(studio.video.films.drag.is_none());
+
+        // Dragging the left edge leftwards when trim_in == 0.0 must stay clamped at source start (start == 2.0).
+        let left_edge = egui::pos2(canvas_x0 + 2.0 * px + 3.0, a3_y);
+        let too_left = egui::pos2(left_edge.x - 1.5 * px, a3_y);
+        run_frame(&ctx, &mut studio, vec![egui::Event::PointerMoved(left_edge)]);
+        run_frame(
+            &ctx,
+            &mut studio,
+            vec![
+                egui::Event::PointerMoved(left_edge),
+                egui::Event::PointerButton {
+                    pos: left_edge,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        run_frame(&ctx, &mut studio, vec![egui::Event::PointerMoved(too_left)]);
+        run_frame(
+            &ctx,
+            &mut studio,
+            vec![
+                egui::Event::PointerMoved(too_left),
+                egui::Event::PointerButton {
+                    pos: too_left,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let after_left = studio.video.films.info.clips.iter().find(|c| c.id == clip_id).unwrap();
+        assert!((after_left.start - 2.0).abs() < 1e-6, "TrimLeft must not pull before trim_in=0, got start={}", after_left.start);
+        assert!(after_left.trim_in.abs() < 1e-6);
     }
 }

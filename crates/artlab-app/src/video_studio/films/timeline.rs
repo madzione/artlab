@@ -506,7 +506,15 @@ fn timeline(ui: &mut egui::Ui, studio: &mut Studio, r: Rect) {
 
     // Ruler + horizontal scrollable lanes strictly bounded to `lanes_r`.
     let px = studio.video.films.px_per_sec.clamp(4.0, 100.0);
-    let dur = studio.video.films.info.duration().max(12.0) + 8.0;
+    let drag_extent = studio.video.films.drag.as_ref().and_then(|d| {
+        if d.kind != DragKind::TrimRight {
+            return None;
+        }
+        let sd = d.source_dur?;
+        let c = studio.video.films.info.clips.iter().find(|c| c.id == d.clip_id)?;
+        Some(c.start + (sd - c.trim_in.max(0.0)).max(0.0))
+    });
+    let dur = studio.video.films.info.duration().max(drag_extent.unwrap_or(0.0)).max(12.0) + 8.0;
     let total_w = (dur as f32 * px + 160.0).max(lanes_r.width());
 
     let scroll_out = ui
@@ -588,6 +596,7 @@ fn timeline(ui: &mut egui::Ui, studio: &mut Studio, r: Rect) {
                 let mut ungroup_id: Option<String> = None;
                 let mut cycle_join: Option<String> = None;
                 let mut append_mode: Option<ShotGenMode> = None;
+                let mut active_resize: Option<ResizeOverlay> = None;
                 let selected_id = studio.video.films.selected_clip.clone();
                 let selected_clips = studio.video.films.selected_clips.clone();
                 let selected_group_id = selected_id
@@ -703,14 +712,36 @@ fn timeline(ui: &mut egui::Ui, studio: &mut Studio, r: Rect) {
                                 ui.close();
                             }
                         });
+                        let src_dur = clip_source_duration(studio, c);
                         if !tr.locked {
-                            handle_clip_drag(studio, &c.id, tr.kind, c.start, c.duration, px, &lane_bounds, &lr, &rr, &br);
+                            handle_clip_drag(
+                                studio,
+                                &c.id,
+                                tr.kind,
+                                c.start,
+                                c.duration,
+                                c.looped,
+                                src_dur,
+                                px,
+                                &lane_bounds,
+                                &lr,
+                                &rr,
+                                &br,
+                            );
                         }
+
+                        let active_trim_kind = studio
+                            .video
+                            .films
+                            .drag
+                            .as_ref()
+                            .filter(|d| d.clip_id == c.id && matches!(d.kind, DragKind::TrimLeft | DragKind::TrimRight))
+                            .map(|d| d.kind);
+                        let is_trimming = active_trim_kind.is_some();
 
                         // Audio waveform bars for audio/music clips (full real length, viewport-culled).
                         if tr.kind == TrackKind::Audio {
                             let wave = clip_wave(studio, c);
-                            let src_dur = clip_source_duration(studio, c);
                             draw_audio_bars(
                                 ui.painter(),
                                 cr,
@@ -723,6 +754,56 @@ fn timeline(ui: &mut egui::Ui, studio: &mut Studio, r: Rect) {
                                 src_dur,
                                 &c.id,
                             );
+                        }
+
+                        // Persistent source-end / loop-seam / past-end indicator on clips with finite source media.
+                        if let Some(sd) = src_dur {
+                            draw_clip_source_end(
+                                ui.painter(),
+                                cr,
+                                canvas_r.min.x,
+                                c.start,
+                                c.duration,
+                                c.trim_in,
+                                sd,
+                                c.looped,
+                                px,
+                                is_trimming,
+                            );
+                        }
+
+                        // Capture active resize (or right-edge hover preview) to render above neighboring clips.
+                        if let Some(kind) = active_trim_kind {
+                            let live = studio.video.films.info.clips.iter().find(|x| x.id == c.id).unwrap_or(c);
+                            active_resize = Some(ResizeOverlay {
+                                kind,
+                                active_drag: true,
+                                lane_r,
+                                clip_start: live.start,
+                                clip_dur: live.duration,
+                                trim_in: live.trim_in,
+                                looped: live.looped,
+                                source_dur: src_dur,
+                                track_color,
+                            });
+                        } else if active_resize.is_none()
+                            && studio.video.films.drag.is_none()
+                            && !tr.locked
+                            && edge > 0.0
+                            && rr.hovered()
+                            && src_dur.is_some()
+                        {
+                            active_resize = Some(ResizeOverlay {
+                                kind: DragKind::TrimRight,
+                                active_drag: false,
+                                lane_r,
+                                clip_start: c.start,
+                                clip_dur: c.duration,
+                                trim_in: c.trim_in,
+                                looped: c.looped,
+                                source_dur: src_dur,
+                                track_color,
+                            });
                         }
 
                         // Subtle link glyph on grouped clips
@@ -864,6 +945,11 @@ fn timeline(ui: &mut egui::Ui, studio: &mut Studio, r: Rect) {
                     }
 
                     y += h;
+                }
+
+                // Active extending/resizing track-end guide, ghost extent & live readout pill
+                if let Some(ov) = active_resize {
+                    draw_resize_overlay(ui.painter(), &ov, canvas_r.min.x, px, ruler_r.max.y);
                 }
 
                 // Full-height Ember playhead needle
@@ -1450,6 +1536,325 @@ fn timeline_toolbar(ui: &mut egui::Ui, studio: &mut Studio, r: Rect) {
     );
 }
 
+/// Magnetic snap radius in pixels when extending a clip toward its source end (or loop seam).
+const END_SNAP_PX: f32 = 10.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum SourceEndState {
+    /// Still inside the available source media (`avail` seconds from `trim_in` to source end).
+    Within { avail: f64 },
+    /// Right at the true end of the source media.
+    AtEnd { avail: f64 },
+    /// Extended past the end of a non-looped source (`over` seconds of silent/blank tail).
+    PastEnd { avail: f64, over: f64 },
+    /// Looped clip extending across `loops` passes (`on_seam` when aligned with a loop repeat).
+    Looped { src_dur: f64, avail: f64, loops: usize, on_seam: bool },
+}
+
+/// Classify how a clip's timeline `duration` relates to its finite `source_dur` given `trim_in` and `looped`.
+pub(super) fn source_end_state(duration: f64, trim_in: f64, source_dur: f64, looped: bool) -> SourceEndState {
+    const TOL: f64 = 0.055;
+    let avail = (source_dur - trim_in.max(0.0)).max(0.0);
+    if looped && source_dur > 0.05 {
+        if duration <= avail + TOL {
+            if (duration - avail).abs() <= TOL { SourceEndState::AtEnd { avail } } else { SourceEndState::Within { avail } }
+        } else {
+            let extra = (duration - avail).max(0.0);
+            let loops = 1 + (extra / source_dur).ceil() as usize;
+            let rem = extra % source_dur;
+            let on_seam = rem <= TOL || (source_dur - rem) <= TOL;
+            SourceEndState::Looped { src_dur: source_dur, avail, loops, on_seam }
+        }
+    } else if duration > avail + TOL {
+        SourceEndState::PastEnd { avail, over: duration - avail }
+    } else if (duration - avail).abs() <= TOL {
+        SourceEndState::AtEnd { avail }
+    } else {
+        SourceEndState::Within { avail }
+    }
+}
+
+/// Compute the new timeline duration during a `TrimRight` drag with gentle magnetic snapping
+/// to the source track's true end (or nearest loop boundary when `looped == true`).
+pub(super) fn snap_trim_right_duration(raw_dur: f64, trim_in: f64, source_dur: Option<f64>, looped: bool, px_per_sec: f32) -> f64 {
+    let raw = raw_dur.max(0.6);
+    let snap_dt = (END_SNAP_PX / px_per_sec.max(1.0)) as f64;
+    if let Some(sd) = source_dur.filter(|&s| s.is_finite() && s > 0.05) {
+        let avail = (sd - trim_in.max(0.0)).max(0.6);
+        if (raw - avail).abs() <= snap_dt {
+            return (avail * 10.0).round() / 10.0;
+        }
+        if looped && raw > avail {
+            let k = ((raw - avail) / sd).round().max(1.0);
+            let seam = avail + k * sd;
+            if (raw - seam).abs() <= snap_dt {
+                return (seam * 10.0).round() / 10.0;
+            }
+        }
+    }
+    (raw * 10.0).round() / 10.0
+}
+
+struct ResizeOverlay {
+    kind: DragKind,
+    active_drag: bool,
+    lane_r: Rect,
+    clip_start: f64,
+    clip_dur: f64,
+    trim_in: f64,
+    looped: bool,
+    source_dur: Option<f64>,
+    track_color: Color32,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_clip_source_end(
+    painter: &egui::Painter,
+    cr: Rect,
+    canvas_x0: f32,
+    clip_start: f64,
+    clip_dur: f64,
+    trim_in: f64,
+    src_dur: f64,
+    looped: bool,
+    px: f32,
+    is_trimming: bool,
+) {
+    let vis_x = painter.clip_rect().x_range();
+    match source_end_state(clip_dur, trim_in, src_dur, looped) {
+        SourceEndState::PastEnd { avail, .. } => {
+            let end_x = canvas_x0 + ((clip_start + avail) as f32) * px;
+            let tail_min_x = end_x.max(cr.min.x + 1.0);
+            let tail_max_x = cr.max.x - 1.0;
+            if tail_max_x > tail_min_x {
+                let tail_r = Rect::from_min_max(pos2(tail_min_x, cr.min.y + 1.0), pos2(tail_max_x, cr.max.y - 1.0));
+                painter.rect_filled(tail_r, 4, theme::faded(*WARN, 0.14));
+                // Diagonal hatch lines inside the past-end region (culled to visible viewport).
+                let h = tail_r.height();
+                let step = 10.0f32;
+                let hatch_col = theme::faded(*WARN, 0.30);
+                let x_lo = (tail_r.min.x - h).max(vis_x.min - h);
+                let x_hi = tail_r.max.x.min(vis_x.max + h);
+                let mut sx = ((x_lo - tail_r.min.x) / step).floor() * step + tail_r.min.x;
+                while sx <= x_hi {
+                    let p0 = pos2(sx, tail_r.max.y);
+                    let p1 = pos2(sx + h, tail_r.min.y);
+                    // Clip diagonal segment to `tail_r` horizontally.
+                    let t0 = if p0.x < tail_r.min.x { (tail_r.min.x - p0.x) / h } else { 0.0 };
+                    let t1 = if p1.x > tail_r.max.x { (tail_r.max.x - p0.x) / h } else { 1.0 };
+                    if t1 > t0 {
+                        let a = pos2(p0.x + t0 * h, p0.y - t0 * h);
+                        let b = pos2(p0.x + t1 * h, p0.y - t1 * h);
+                        painter.line_segment([a, b], Stroke::new(1.0, hatch_col));
+                    }
+                    sx += step;
+                }
+                if tail_r.width() >= 38.0 {
+                    let g = painter.layout_no_wrap("END".into(), theme::semibold(9.0), *WARN);
+                    let pr = Rect::from_min_size(pos2(tail_r.min.x + 5.0, tail_r.min.y + 4.0), g.size() + vec2(8.0, 4.0));
+                    painter.rect_filled(pr, 3, theme::faded(*WARN, 0.22));
+                    painter.galley(pr.min + vec2(4.0, 2.0), g, *WARN);
+                }
+            }
+            if end_x >= cr.min.x && end_x <= cr.max.x {
+                painter.vline(end_x, cr.y_range(), Stroke::new(2.0, *WARN));
+                // Small top & bottom end-cap ticks
+                painter.hline((end_x - 3.0)..=(end_x + 3.0), cr.min.y + 1.0, Stroke::new(2.0, *WARN));
+                painter.hline((end_x - 3.0)..=(end_x + 3.0), cr.max.y - 1.0, Stroke::new(2.0, *WARN));
+            }
+        }
+        SourceEndState::AtEnd { .. } => {
+            // Subtle end-of-source corner notch + right-edge bar (like NLE media-end markers).
+            let col = if is_trimming { *OK } else { theme::faded(*TEXT2, 0.65) };
+            let notch = 7.0f32;
+            if cr.width() >= 18.0 {
+                painter.add(egui::Shape::convex_polygon(
+                    vec![
+                        pos2(cr.max.x - notch, cr.min.y + 1.0),
+                        pos2(cr.max.x - 1.0, cr.min.y + 1.0),
+                        pos2(cr.max.x - 1.0, cr.min.y + notch),
+                    ],
+                    col,
+                    Stroke::NONE,
+                ));
+            }
+            if is_trimming {
+                painter.vline(cr.max.x - 1.0, cr.y_range(), Stroke::new(2.0, *OK));
+            }
+        }
+        SourceEndState::Looped { src_dur: sd, avail, .. } => {
+            let seam_col = theme::faded(*ACCENT, 0.60);
+            let min_k = (((vis_x.min - canvas_x0) as f64 / px as f64 - clip_start - avail) / sd).floor().max(0.0) as usize;
+            let mut k = min_k;
+            loop {
+                let seam_t = avail + k as f64 * sd;
+                if seam_t >= clip_dur - 0.05 {
+                    break;
+                }
+                let sx = canvas_x0 + ((clip_start + seam_t) as f32) * px;
+                if sx > vis_x.max + 4.0 {
+                    break;
+                }
+                if sx > cr.min.x + 2.0 && sx < cr.max.x - 2.0 {
+                    draw_dashed_vline(painter, sx, (cr.min.y + 3.0)..=(cr.max.y - 3.0), 4.0, 3.0, Stroke::new(1.2, seam_col));
+                    painter.add(egui::Shape::convex_polygon(
+                        vec![pos2(sx - 3.5, cr.min.y + 1.0), pos2(sx + 3.5, cr.min.y + 1.0), pos2(sx, cr.min.y + 6.0)],
+                        seam_col,
+                        Stroke::NONE,
+                    ));
+                }
+                k += 1;
+            }
+        }
+        SourceEndState::Within { .. } => {}
+    }
+}
+
+fn draw_dashed_vline(painter: &egui::Painter, x: f32, y_range: std::ops::RangeInclusive<f32>, dash: f32, gap: f32, stroke: Stroke) {
+    let mut y = *y_range.start();
+    let y_end = *y_range.end();
+    while y < y_end {
+        let y2 = (y + dash).min(y_end);
+        painter.vline(x, y..=y2, stroke);
+        y += dash + gap;
+    }
+}
+
+fn draw_dashed_hline(painter: &egui::Painter, x_range: std::ops::RangeInclusive<f32>, y: f32, dash: f32, gap: f32, stroke: Stroke) {
+    let vis_x = painter.clip_rect().x_range();
+    let x_lo = (*x_range.start()).max(vis_x.min - dash);
+    let x_hi = (*x_range.end()).min(vis_x.max + dash);
+    if x_hi <= x_lo {
+        return;
+    }
+    let step = dash + gap;
+    let first = *x_range.start() + ((x_lo - *x_range.start()) / step).floor().max(0.0) * step;
+    let mut x = first;
+    while x < x_hi {
+        let x2 = (x + dash).min(x_hi);
+        painter.hline(x..=x2, y, stroke);
+        x += step;
+    }
+}
+
+fn draw_resize_overlay(painter: &egui::Painter, ov: &ResizeOverlay, canvas_x0: f32, px: f32, min_top_y: f32) {
+    let vis = painter.clip_rect();
+    let cr_min_x = canvas_x0 + (ov.clip_start as f32) * px;
+    let cr_max_x = cr_min_x + ((ov.clip_dur as f32) * px).max(34.0);
+    let cr_y0 = ov.lane_r.min.y + 4.0;
+    let cr_y1 = ov.lane_r.max.y - 4.0;
+
+    if ov.kind == DragKind::TrimRight
+        && let Some(sd) = ov.source_dur
+    {
+        let state = source_end_state(ov.clip_dur, ov.trim_in, sd, ov.looped);
+        let avail = (sd - ov.trim_in.max(0.0)).max(0.0);
+        let end_x = canvas_x0 + ((ov.clip_start + avail) as f32) * px;
+        let marker_col = match state {
+            SourceEndState::PastEnd { .. } => *WARN,
+            SourceEndState::AtEnd { .. } => *OK,
+            SourceEndState::Within { .. } | SourceEndState::Looped { .. } => *ACCENT,
+        };
+
+        // Ghost outline showing remaining available source length ahead of the current right edge.
+        if end_x > cr_max_x + 2.0 {
+            let ghost_x0 = cr_max_x.max(vis.min.x);
+            let ghost_x1 = end_x.min(vis.max.x);
+            if ghost_x1 > ghost_x0 {
+                let gr = Rect::from_min_max(pos2(ghost_x0, cr_y0), pos2(ghost_x1, cr_y1));
+                painter.rect_filled(gr, 0, theme::faded(ov.track_color, 0.08));
+                let dash_stroke = Stroke::new(1.1, theme::faded(marker_col, 0.55));
+                draw_dashed_hline(painter, cr_max_x..=end_x, cr_y0, 5.0, 4.0, dash_stroke);
+                draw_dashed_hline(painter, cr_max_x..=end_x, cr_y1, 5.0, 4.0, dash_stroke);
+            }
+        }
+
+        // End-of-track vertical guide bar & flag at `end_x`, or right-edge off-screen pointer when zoomed in.
+        if end_x >= vis.min.x - 2.0 && end_x <= vis.max.x + 2.0 {
+            painter.vline(end_x, ov.lane_r.y_range(), Stroke::new(2.0, marker_col));
+            let tag = if ov.looped { format!("Loop · {}", clock(avail)) } else { format!("End · {}", clock(avail)) };
+            let g = painter.layout_no_wrap(tag, theme::semibold(10.0), marker_col);
+            let pw = g.size().x + 10.0;
+            let ph = g.size().y + 5.0;
+            let px_left = (end_x - pw * 0.5).clamp(vis.min.x + 4.0, (vis.max.x - pw - 4.0).max(vis.min.x + 4.0));
+            let py_top = (ov.lane_r.min.y + 2.0).max(min_top_y + 2.0);
+            let pr = Rect::from_min_size(pos2(px_left, py_top), vec2(pw, ph));
+            painter.rect_filled(pr, 4, theme::shade(215));
+            painter.rect_stroke(pr, 4, Stroke::new(1.0, marker_col), StrokeKind::Inside);
+            painter.galley(pr.min + vec2(5.0, 2.5), g, marker_col);
+        } else if end_x > vis.max.x + 2.0 {
+            // Source end lies past the right edge of the current viewport: show an off-screen indicator pill.
+            let tag = format!("End {} →", clock(avail));
+            let g = painter.layout_no_wrap(tag, theme::semibold(10.0), marker_col);
+            let pw = g.size().x + 10.0;
+            let ph = g.size().y + 5.0;
+            let pr = Rect::from_min_size(pos2(vis.max.x - pw - 6.0, ov.lane_r.min.y + 6.0), vec2(pw, ph));
+            painter.rect_filled(pr, 4, theme::shade(215));
+            painter.rect_stroke(pr, 4, Stroke::new(1.0, marker_col), StrokeKind::Inside);
+            painter.galley(pr.min + vec2(5.0, 2.5), g, marker_col);
+        }
+    } else if ov.kind == DragKind::TrimLeft && ov.source_dur.is_some() {
+        let start_x = canvas_x0 + ((ov.clip_start - ov.trim_in.max(0.0)).max(0.0) as f32) * px;
+        if start_x < cr_min_x - 2.0 {
+            let ghost_x0 = start_x.max(vis.min.x);
+            let ghost_x1 = cr_min_x.min(vis.max.x);
+            if ghost_x1 > ghost_x0 {
+                let gr = Rect::from_min_max(pos2(ghost_x0, cr_y0), pos2(ghost_x1, cr_y1));
+                painter.rect_filled(gr, 0, theme::faded(ov.track_color, 0.08));
+                let dash_stroke = Stroke::new(1.1, theme::faded(*ACCENT, 0.55));
+                draw_dashed_hline(painter, start_x..=cr_min_x, cr_y0, 5.0, 4.0, dash_stroke);
+                draw_dashed_hline(painter, start_x..=cr_min_x, cr_y1, 5.0, 4.0, dash_stroke);
+            }
+        }
+        if start_x >= vis.min.x - 2.0 && start_x <= vis.max.x + 2.0 {
+            let col = if ov.trim_in <= 0.055 { *OK } else { *ACCENT };
+            painter.vline(start_x, ov.lane_r.y_range(), Stroke::new(2.0, col));
+        }
+    }
+
+    if !ov.active_drag {
+        return;
+    }
+
+    // Live floating readout pill anchored to the dragged edge.
+    let (label, pill_col) = match (ov.kind, ov.source_dur) {
+        (DragKind::TrimRight, Some(sd)) => match source_end_state(ov.clip_dur, ov.trim_in, sd, ov.looped) {
+            SourceEndState::Within { avail } => (format!("{} / {}", clock(ov.clip_dur), clock(avail)), OVER),
+            SourceEndState::AtEnd { .. } => (format!("{} · Track end", clock(ov.clip_dur)), *OK),
+            SourceEndState::PastEnd { over, .. } => (format!("{} · Past end (+{:.1}s)", clock(ov.clip_dur), over), *WARN),
+            SourceEndState::Looped { loops, on_seam, .. } => {
+                if on_seam {
+                    (format!("{} · Loop ×{loops}", clock(ov.clip_dur)), *ACCENT)
+                } else {
+                    (format!("{} · ×{loops}", clock(ov.clip_dur)), OVER)
+                }
+            }
+        },
+        (DragKind::TrimRight, None) => (clock(ov.clip_dur), OVER),
+        (DragKind::TrimLeft, Some(_)) => {
+            if ov.trim_in <= 0.055 {
+                (format!("In 0:00.0 · Track start ({})", clock(ov.clip_dur)), *OK)
+            } else {
+                (format!("In {} · {}", clock(ov.trim_in), clock(ov.clip_dur)), OVER)
+            }
+        }
+        (DragKind::TrimLeft, None) => (clock(ov.clip_dur), OVER),
+        (DragKind::Move, _) => return,
+    };
+
+    let edge_x = if ov.kind == DragKind::TrimRight { cr_max_x } else { cr_min_x };
+    let g = painter.layout_no_wrap(label, theme::semibold(10.5), pill_col);
+    let pw = g.size().x + 12.0;
+    let ph = g.size().y + 6.0;
+    let px_left = (edge_x - pw * 0.5).clamp(vis.min.x + 6.0, (vis.max.x - pw - 6.0).max(vis.min.x + 6.0));
+    let above_y = ov.lane_r.min.y - ph - 3.0;
+    let py_top = if above_y >= min_top_y + 2.0 { above_y } else { ov.lane_r.max.y - ph - 5.0 };
+    let pr = Rect::from_min_size(pos2(px_left, py_top), vec2(pw, ph));
+    painter.rect_filled(pr, 5, theme::shade(225));
+    painter.rect_stroke(pr, 5, Stroke::new(1.1, if pill_col == OVER { *ACCENT } else { pill_col }), StrokeKind::Inside);
+    painter.galley(pr.min + vec2(6.0, 3.0), g, pill_col);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_clip_drag(
     studio: &mut Studio,
@@ -1457,6 +1862,8 @@ fn handle_clip_drag(
     track_kind: TrackKind,
     orig_start: f64,
     orig_dur: f64,
+    clip_looped: bool,
+    src_dur: Option<f64>,
     px: f32,
     lane_bounds: &[(String, TrackKind, bool, f32, f32)],
     lr: &egui::Response,
@@ -1470,7 +1877,8 @@ fn handle_clip_drag(
             let members = fs.info.group_members(clip_id);
             let group_orig =
                 fs.info.clips.iter().filter(|c| members.contains(&c.id)).map(|c| (c.id.clone(), c.start, c.duration, c.trim_in)).collect();
-            fs.drag = Some(ClipDrag { clip_id: clip_id.to_string(), kind, start_x: p.x, orig_start, orig_dur, group_orig });
+            fs.drag =
+                Some(ClipDrag { clip_id: clip_id.to_string(), kind, start_x: p.x, orig_start, orig_dur, source_dur: src_dur, group_orig });
         }
     };
     start_drag(lr, DragKind::TrimLeft, &mut studio.video.films);
@@ -1489,6 +1897,7 @@ fn handle_clip_drag(
             && let Some(p) = active_resp.interact_pointer_pos()
         {
             let dt = ((p.x - drag.start_x) / px) as f64;
+            let sd = drag.source_dur.or(src_dur);
             match drag.kind {
                 DragKind::Move => {
                     // Keep the earliest member of the group >= 0.0 so relative offsets never drift.
@@ -1509,11 +1918,14 @@ fn handle_clip_drag(
                 }
                 DragKind::TrimRight => {
                     let orig_end = drag.orig_start + drag.orig_dur;
+                    let dragged_trim = drag.group_orig.iter().find(|(id, _, _, _)| id == clip_id).map_or(0.0, |(_, _, _, t)| *t);
+                    let new_dur = snap_trim_right_duration(drag.orig_dur + dt, dragged_trim, sd, clip_looped, px);
+                    let eff_dt = new_dur - drag.orig_dur;
                     for (mid, ms, md, _) in &drag.group_orig {
                         if (mid == clip_id || ((ms + md) - orig_end).abs() < 0.08)
                             && let Some(c) = studio.video.films.info.clips.iter_mut().find(|c| &c.id == mid)
                         {
-                            c.duration = ((md + dt).max(0.6) * 10.0).round() / 10.0;
+                            c.duration = ((md + eff_dt).max(0.6) * 10.0).round() / 10.0;
                         }
                     }
                 }
@@ -1521,7 +1933,8 @@ fn handle_clip_drag(
                     for (mid, ms, md, mt) in &drag.group_orig {
                         if mid == clip_id || (ms - drag.orig_start).abs() < 0.08 {
                             let end = ms + md;
-                            let ns = (ms + dt).clamp(0.0, end - 0.6);
+                            let min_s = if sd.is_some() { (ms - mt).max(0.0) } else { 0.0 };
+                            let ns = (ms + dt).clamp(min_s, end - 0.6);
                             let rounded_s = (ns * 10.0).round() / 10.0;
                             let delta = rounded_s - ms;
                             if let Some(c) = studio.video.films.info.clips.iter_mut().find(|c| &c.id == mid) {
