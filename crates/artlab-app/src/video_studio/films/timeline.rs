@@ -7,8 +7,8 @@ use bevy_egui::egui;
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
 
 use super::{
-    ClipDrag, DragKind, FilmPick, FilmTab, clip_file, clock, keep, open_render, remove_clip, remove_single_clip, remove_track,
-    select_single_clip, vol_db,
+    ClipDrag, DragKind, FilmPick, FilmTab, clip_file, clip_source_duration, clip_wave, clock, keep, open_render, remove_clip,
+    remove_single_clip, remove_track, select_single_clip, vol_db,
 };
 use crate::state::Studio;
 use crate::theme::{
@@ -37,7 +37,7 @@ pub(crate) fn show(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Context, 
         return;
     }
 
-    super::sync_audio(studio);
+    super::sync_audio(studio, ctx);
     if std::mem::take(&mut studio.video.demo_play) && !studio.video.films.playing {
         studio.video.films.toggle_play();
     }
@@ -505,7 +505,7 @@ fn timeline(ui: &mut egui::Ui, studio: &mut Studio, r: Rect) {
     );
 
     // Ruler + horizontal scrollable lanes strictly bounded to `lanes_r`.
-    let px = studio.video.films.px_per_sec.clamp(16.0, 100.0);
+    let px = studio.video.films.px_per_sec.clamp(4.0, 100.0);
     let dur = studio.video.films.info.duration().max(12.0) + 8.0;
     let total_w = (dur as f32 * px + 160.0).max(lanes_r.width());
 
@@ -537,11 +537,18 @@ fn timeline(ui: &mut egui::Ui, studio: &mut Studio, r: Rect) {
                     1.0
                 } else if px >= 28.0 {
                     2.0
-                } else {
+                } else if px >= 12.0 {
                     5.0
+                } else if px >= 6.0 {
+                    15.0
+                } else {
+                    30.0
                 };
-                let mut s = 0.0;
-                while s <= dur {
+                let vis_x = ui.clip_rect().x_range();
+                let first_tick = (((vis_x.min - canvas_r.min.x) / px).max(0.0) as f64 / step_sec).floor() * step_sec;
+                let last_tick = (((vis_x.max - canvas_r.min.x) / px).max(0.0) as f64 + step_sec).min(dur);
+                let mut s = first_tick.max(0.0);
+                while s <= last_tick {
                     let x = canvas_r.min.x + (s as f32) * px;
                     ui.painter().vline(x, (ruler_r.max.y - 9.0)..=ruler_r.max.y, Stroke::new(1.0, *EDGE));
                     ui.painter().text(
@@ -700,9 +707,22 @@ fn timeline(ui: &mut egui::Ui, studio: &mut Studio, r: Rect) {
                             handle_clip_drag(studio, &c.id, tr.kind, c.start, c.duration, px, &lane_bounds, &lr, &rr, &br);
                         }
 
-                        // Audio waveform bars for audio/music clips
+                        // Audio waveform bars for audio/music clips (full real length, viewport-culled).
                         if tr.kind == TrackKind::Audio {
-                            draw_audio_bars(ui.painter(), cr, &c.id, track_color, c.volume);
+                            let wave = clip_wave(studio, c);
+                            let src_dur = clip_source_duration(studio, c);
+                            draw_audio_bars(
+                                ui.painter(),
+                                cr,
+                                px,
+                                c.trim_in,
+                                c.looped,
+                                track_color,
+                                c.volume,
+                                wave.as_deref(),
+                                src_dur,
+                                &c.id,
+                            );
                         }
 
                         // Subtle link glyph on grouped clips
@@ -1421,9 +1441,9 @@ fn timeline_toolbar(ui: &mut egui::Ui, studio: &mut Studio, r: Rect) {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button("Fit").clicked() {
                     let dur = studio.video.films.info.duration().max(10.0) as f32 + 4.0;
-                    studio.video.films.px_per_sec = ((r.width() - TRACK_HEADER_W - 140.0) / dur).clamp(18.0, 80.0);
+                    studio.video.films.px_per_sec = ((r.width() - TRACK_HEADER_W - 140.0) / dur).clamp(4.0, 80.0);
                 }
-                theme::slider(ui, &mut studio.video.films.px_per_sec, 18.0..=80.0, 74.0);
+                theme::slider(ui, &mut studio.video.films.px_per_sec, 4.0..=80.0, 74.0);
                 ui.label(theme::weak("Zoom"));
             });
         },
@@ -1540,20 +1560,91 @@ fn track_accent(tr: &artlab_core::films::FilmTrack, idx: usize, groups: &[artlab
     }
 }
 
-fn draw_audio_bars(painter: &egui::Painter, r: Rect, seed_id: &str, col: Color32, volume: f32) {
-    let mut seed: u64 = seed_id.bytes().fold(0x9E37_79B9_7F4A_7C15, |a, b| a.wrapping_mul(31).wrapping_add(b as u64));
-    let n = ((r.width() / 4.0) as usize).clamp(4, 240);
-    let cy = r.center().y;
+const AUDIO_BAR_STRIDE: f32 = 4.0;
+
+/// Compute `(x, half_height)` waveform bars for an audio clip inside `vis_x`.
+/// Spans the entire real length of the clip (no fixed bar count cap), culled to the visible viewport,
+/// sampling real decoded waveform peaks when available and stopping at the source end when unlooped.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn audio_bar_layout(
+    r: Rect,
+    vis_x: std::ops::RangeInclusive<f32>,
+    px_per_sec: f32,
+    trim_in: f64,
+    looped: bool,
+    volume: f32,
+    wave: Option<&super::audio::AudioWave>,
+    source_dur: Option<f64>,
+    seed_id: &str,
+) -> Vec<(f32, f32)> {
+    let first_x = r.min.x + 3.0;
+    let last_x = r.max.x - 2.0;
+    if last_x <= first_x || px_per_sec <= 0.0 {
+        return Vec::new();
+    }
+    let vis_lo = first_x.max(*vis_x.start() - AUDIO_BAR_STRIDE);
+    let vis_hi = last_x.min(*vis_x.end() + AUDIO_BAR_STRIDE);
+    if vis_hi < vis_lo {
+        return Vec::new();
+    }
+    let i_start = ((vis_lo - first_x) / AUDIO_BAR_STRIDE).floor().max(0.0) as usize;
+    let i_end = ((vis_hi - first_x) / AUDIO_BAR_STRIDE).ceil().max(0.0) as usize;
     let max_h = (r.height() * 0.42) * volume.clamp(0.15, 1.3);
-    let bar_col = theme::faded(col, 0.55);
-    for i in 0..n {
-        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        let v = ((seed >> 33) as f32) / (u32::MAX as f32);
-        let h = (2.0 + v * max_h).min(r.height() * 0.44);
-        let x = r.min.x + 3.0 + i as f32 * 4.0;
-        if x < r.max.x - 2.0 {
-            painter.vline(x, (cy - h)..=(cy + h), Stroke::new(1.5, bar_col));
+    let cap_h = r.height() * 0.44;
+    let dt = (AUDIO_BAR_STRIDE / px_per_sec) as f64;
+    let base_seed: u64 = seed_id.bytes().fold(0x9E37_79B9_7F4A_7C15, |a, b| a.wrapping_mul(31).wrapping_add(b as u64));
+    let real_dur = wave.map(|w| w.duration).or(source_dur).filter(|&d| d > 0.0);
+
+    let mut out = Vec::with_capacity(i_end.saturating_sub(i_start) + 1);
+    for i in i_start..=i_end {
+        let x = first_x + i as f32 * AUDIO_BAR_STRIDE;
+        if x >= last_x {
+            break;
         }
+        let local_t = ((x - r.min.x) / px_per_sec) as f64;
+        let src_t = trim_in.max(0.0) + local_t;
+        if let Some(sd) = real_dur
+            && !looped
+            && src_t >= sd
+        {
+            break;
+        }
+        let v = if let Some(w) = wave.filter(|w| w.duration > 0.0 && !w.peaks.is_empty()) {
+            let eff_t = if looped { src_t % w.duration } else { src_t };
+            w.peak_in(eff_t, (eff_t + dt).min(w.duration))
+        } else {
+            let mut h = base_seed ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            h ^= h >> 30;
+            h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            h ^= h >> 27;
+            h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
+            h ^= h >> 31;
+            (h >> 40) as f32 / (1u64 << 24) as f32
+        };
+        let half_h = (1.5 + v * max_h).min(cap_h);
+        out.push((x, half_h));
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_audio_bars(
+    painter: &egui::Painter,
+    r: Rect,
+    px_per_sec: f32,
+    trim_in: f64,
+    looped: bool,
+    col: Color32,
+    volume: f32,
+    wave: Option<&super::audio::AudioWave>,
+    source_dur: Option<f64>,
+    seed_id: &str,
+) {
+    let vis_x = painter.clip_rect().x_range();
+    let cy = r.center().y;
+    let bar_col = theme::faded(col, 0.55);
+    for (x, h) in audio_bar_layout(r, vis_x.min..=vis_x.max, px_per_sec, trim_in, looped, volume, wave, source_dur, seed_id) {
+        painter.vline(x, (cy - h)..=(cy + h), Stroke::new(1.5, bar_col));
     }
     let vy = (r.max.y - (r.height() * (volume / 1.5).clamp(0.1, 0.9))).clamp(r.min.y + 4.0, r.max.y - 4.0);
     painter.hline(r.x_range(), vy, Stroke::new(1.0, theme::faded(OVER, 0.4)));

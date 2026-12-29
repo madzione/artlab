@@ -296,14 +296,18 @@ fn shot_tab(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Context) {
             keep(studio);
             studio.toast("Ungrouped clip — audio can now slide independently", false);
         }
+        let clip_snap = studio.video.films.info.clips[clip_idx].clone();
+        let src_dur = super::clip_source_duration(studio, &clip_snap);
         let c = &mut studio.video.films.info.clips[clip_idx];
         theme::section(ui, "Audio controls");
         let mut vol = c.volume;
         if theme::slider_row(ui, "Clip level", &vol_db(vol), &mut vol, 0.0..=1.5).changed() {
             c.volume = vol;
         }
+        let max_dur = src_dur.unwrap_or(60.0).max(c.duration).max(60.0) as f32;
         let mut dur = c.duration as f32;
-        if theme::slider_row(ui, "Length", &format!("{dur:.1} s"), &mut dur, 0.5..=60.0).changed() {
+        let dur_lbl = if dur >= 60.0 { clock(dur as f64) } else { format!("{dur:.1} s") };
+        if theme::slider_row(ui, "Length", &dur_lbl, &mut dur, 0.5..=max_dur).changed() {
             c.duration = (dur as f64 * 10.0).round() / 10.0;
         }
         let mut fi = c.fade_in as f32;

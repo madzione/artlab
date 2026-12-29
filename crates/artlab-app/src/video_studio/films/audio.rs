@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use artlab_core::sound::Sound;
+use bevy_egui::egui;
 
 use crate::video_studio::frames::{self, SoundStatus};
 
@@ -60,7 +61,7 @@ pub(crate) struct FilmAudioState {
 }
 
 enum Cmd {
-    SetPlan { clips: Vec<AudioClipSpec>, duration: f64 },
+    SetPlan { clips: Vec<AudioClipSpec>, watch_paths: Vec<PathBuf>, duration: f64 },
     PlayFrom { at: f64, looping: bool, seq: u64 },
     Pause { seq: u64 },
     Seek { at: f64, seq: u64 },
@@ -69,15 +70,65 @@ enum Cmd {
     Loop(bool),
 }
 
+/// Compact waveform envelope computed off the UI thread from decoded 48 kHz stereo PCM.
+#[derive(Debug, Clone)]
+pub(crate) struct AudioWave {
+    /// Real source audio duration in seconds (`frames / MIX_RATE`).
+    pub duration: f64,
+    /// Normalized peak amplitude per time bin in `0.0..=1.0` across `[0, duration]`.
+    pub peaks: Vec<f32>,
+}
+
+impl AudioWave {
+    pub(crate) fn from_stereo(stereo: &Stereo48k) -> Self {
+        let frames = stereo.frames;
+        if frames == 0 {
+            return Self { duration: 0.0, peaks: Vec::new() };
+        }
+        let duration = frames as f64 / MIX_RATE as f64;
+        // ~25 bins/sec gives crisp bars across zoomed-in multi-minute tracks while staying compact in RAM.
+        let bins = ((duration * 25.0).round() as usize).clamp(64, 8192).min(frames);
+        let mut raw = Vec::with_capacity(bins);
+        let mut top = 0.05f32;
+        for i in 0..bins {
+            let a = i * frames / bins;
+            let b = ((i + 1) * frames / bins).max(a + 1).min(frames);
+            let mut peak = 0.0f32;
+            for f in a..b {
+                let (l, r) = stereo.frame(f);
+                peak = peak.max(l.abs()).max(r.abs());
+            }
+            top = top.max(peak);
+            raw.push(peak);
+        }
+        let inv = 1.0 / top;
+        let peaks = raw.into_iter().map(|p| (p * inv).clamp(0.0, 1.0)).collect();
+        Self { duration, peaks }
+    }
+
+    /// Peak amplitude in `0.0..=1.0` over source time interval `[t0, t1]` (seconds).
+    pub(crate) fn peak_in(&self, t0: f64, t1: f64) -> f32 {
+        if self.peaks.is_empty() || self.duration <= 0.0 {
+            return 0.0;
+        }
+        let n = self.peaks.len();
+        let a = ((t0.clamp(0.0, self.duration) / self.duration) * n as f64).floor() as usize;
+        let b = ((t1.clamp(0.0, self.duration) / self.duration) * n as f64).ceil() as usize;
+        let a = a.min(n - 1);
+        let b = b.max(a + 1).min(n);
+        self.peaks[a..b].iter().copied().fold(0.0f32, f32::max)
+    }
+}
+
 enum DecodeResult {
-    Ready(PathBuf, Arc<Stereo48k>),
+    Ready(PathBuf, Arc<Stereo48k>, Arc<AudioWave>),
     Pending(PathBuf),
     Silent(PathBuf),
 }
 
 /// Interleaved 48 kHz stereo PCM buffer ready for zero-copy real-time mixing.
 #[derive(Debug)]
-struct Stereo48k {
+pub(crate) struct Stereo48k {
     /// Interleaved `[L0, R0, L1, R1, ...]`.
     samples: Vec<f32>,
     frames: usize,
@@ -325,7 +376,10 @@ fn soft_limit(x: f32) -> f32 {
 pub(crate) struct FilmAudio {
     tx: mpsc::Sender<Cmd>,
     state: Arc<Mutex<FilmAudioState>>,
+    waves: Arc<Mutex<HashMap<PathBuf, Arc<AudioWave>>>>,
+    repaint: Arc<Mutex<Option<egui::Context>>>,
     last_plan: Vec<AudioClipSpec>,
+    last_watch: Vec<PathBuf>,
     last_duration: f64,
     seq: u64,
 }
@@ -334,26 +388,40 @@ impl FilmAudio {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel();
         let state = Arc::new(Mutex::new(FilmAudioState::default()));
-        let s = state.clone();
+        let waves = Arc::new(Mutex::new(HashMap::new()));
+        let repaint = Arc::new(Mutex::new(None));
+        let (s, w, r) = (state.clone(), waves.clone(), repaint.clone());
         std::thread::Builder::new()
             .name("artlab-film-audio".into())
-            .spawn(move || worker(rx, s))
+            .spawn(move || worker(rx, s, w, r))
             .expect("a thread for film audio playback");
-        Self { tx, state, last_plan: Vec::new(), last_duration: 0.0, seq: 0 }
+        Self { tx, state, waves, repaint, last_plan: Vec::new(), last_watch: Vec::new(), last_duration: 0.0, seq: 0 }
     }
 
     pub fn state(&self) -> FilmAudioState {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// Update the active timeline audio plan (only notifies the worker when clips or duration changed).
-    pub fn set_plan(&mut self, clips: Vec<AudioClipSpec>, duration: f64) {
-        if clips == self.last_plan && (duration - self.last_duration).abs() < 1e-4 {
+    /// Decoded waveform peaks and real source duration for `path`, once ready.
+    pub fn wave(&self, path: &Path) -> Option<Arc<AudioWave>> {
+        self.waves.lock().unwrap_or_else(|e| e.into_inner()).get(path).cloned()
+    }
+
+    /// Update the active timeline audio plan (only notifies the worker when clips, watched paths or duration changed).
+    pub fn set_plan(&mut self, clips: Vec<AudioClipSpec>, watch_paths: Vec<PathBuf>, duration: f64, ctx: &egui::Context) {
+        {
+            let mut slot = self.repaint.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                *slot = Some(ctx.clone());
+            }
+        }
+        if clips == self.last_plan && watch_paths == self.last_watch && (duration - self.last_duration).abs() < 1e-4 {
             return;
         }
         self.last_plan = clips.clone();
+        self.last_watch = watch_paths.clone();
         self.last_duration = duration;
-        self.tx.send(Cmd::SetPlan { clips, duration }).ok();
+        self.tx.send(Cmd::SetPlan { clips, watch_paths, duration }).ok();
     }
 
     pub fn play_from(&mut self, at: f64, looping: bool) {
@@ -423,13 +491,21 @@ fn decode_path(path: &Path) -> DecodeResult {
     let is_wav = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("wav"));
     if is_wav {
         return match Sound::read(path) {
-            Ok(sound) => DecodeResult::Ready(path.to_path_buf(), Arc::new(Stereo48k::from_sound(&sound))),
+            Ok(sound) => {
+                let stereo = Arc::new(Stereo48k::from_sound(&sound));
+                let wave = Arc::new(AudioWave::from_stereo(&stereo));
+                DecodeResult::Ready(path.to_path_buf(), stereo, wave)
+            }
             Err(_) => DecodeResult::Silent(path.to_path_buf()),
         };
     }
     match frames::sound_ready(path) {
         SoundStatus::Ready(wav) => match Sound::read(&wav) {
-            Ok(sound) => DecodeResult::Ready(path.to_path_buf(), Arc::new(Stereo48k::from_sound(&sound))),
+            Ok(sound) => {
+                let stereo = Arc::new(Stereo48k::from_sound(&sound));
+                let wave = Arc::new(AudioWave::from_stereo(&stereo));
+                DecodeResult::Ready(path.to_path_buf(), stereo, wave)
+            }
             Err(_) => DecodeResult::Silent(path.to_path_buf()),
         },
         SoundStatus::Pending => DecodeResult::Pending(path.to_path_buf()),
@@ -475,7 +551,12 @@ fn rebuild_mix(plan: &[AudioClipSpec], duration: f64, cache: &HashMap<PathBuf, C
     LiveMix { clips, total_frames: secs_to_frames(duration) }
 }
 
-fn worker(rx: mpsc::Receiver<Cmd>, state: Arc<Mutex<FilmAudioState>>) {
+fn worker(
+    rx: mpsc::Receiver<Cmd>,
+    state: Arc<Mutex<FilmAudioState>>,
+    waves: Arc<Mutex<HashMap<PathBuf, Arc<AudioWave>>>>,
+    repaint: Arc<Mutex<Option<egui::Context>>>,
+) {
     let shared_mix = Arc::new(SharedMix::new());
     let (dec_req_tx, dec_req_rx) = mpsc::channel::<PathBuf>();
     let (dec_res_tx, dec_res_rx) = mpsc::channel::<DecodeResult>();
@@ -496,6 +577,7 @@ fn worker(rx: mpsc::Receiver<Cmd>, state: Arc<Mutex<FilmAudioState>>) {
     let mut device: Option<rodio::MixerDeviceSink> = None;
     let mut player: Option<rodio::Player> = None;
     let mut plan: Vec<AudioClipSpec> = Vec::new();
+    let mut watch_paths: Vec<PathBuf> = Vec::new();
     let mut duration: f64 = 0.0;
     let mut cache: HashMap<PathBuf, CacheEntry> = HashMap::new();
     let mut in_flight: HashSet<PathBuf> = HashSet::new();
@@ -527,38 +609,41 @@ fn worker(rx: mpsc::Receiver<Cmd>, state: Arc<Mutex<FilmAudioState>>) {
         }
     };
 
-    let request_missing = |plan: &[AudioClipSpec], cache: &mut HashMap<PathBuf, CacheEntry>, in_flight: &mut HashSet<PathBuf>| {
-        let active_paths: HashSet<&PathBuf> = plan.iter().map(|c| &c.path).collect();
-        // Drop stale Pending entries not in the active plan, and cap total cached clips.
-        cache.retain(|k, v| !matches!(v, CacheEntry::Pending(_)) || active_paths.contains(k));
-        if cache.len() > MAX_CACHED_CLIPS {
-            cache.retain(|k, _| active_paths.contains(k));
-        }
-        let now = Instant::now();
-        for p in active_paths {
-            if in_flight.contains(p) {
-                continue;
+    let request_missing =
+        |plan: &[AudioClipSpec], watch: &[PathBuf], cache: &mut HashMap<PathBuf, CacheEntry>, in_flight: &mut HashSet<PathBuf>| {
+            let active_paths: HashSet<&PathBuf> = plan.iter().map(|c| &c.path).chain(watch.iter()).collect();
+            // Drop stale Pending entries not in the active plan, and cap total cached clips.
+            cache.retain(|k, v| !matches!(v, CacheEntry::Pending(_)) || active_paths.contains(k));
+            if cache.len() > MAX_CACHED_CLIPS {
+                cache.retain(|k, _| active_paths.contains(k));
+                waves.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| active_paths.contains(k));
             }
-            let should_try = match cache.get(p) {
-                None => true,
-                Some(CacheEntry::Pending(last)) => now.duration_since(*last) >= Duration::from_millis(180),
-                Some(CacheEntry::Ready(_) | CacheEntry::Silent) => false,
-            };
-            if should_try {
-                in_flight.insert(p.clone());
-                let _ = dec_req_tx.send(p.clone());
+            let now = Instant::now();
+            for p in active_paths {
+                if in_flight.contains(p) {
+                    continue;
+                }
+                let should_try = match cache.get(p) {
+                    None => true,
+                    Some(CacheEntry::Pending(last)) => now.duration_since(*last) >= Duration::from_millis(180),
+                    Some(CacheEntry::Ready(_) | CacheEntry::Silent) => false,
+                };
+                if should_try {
+                    in_flight.insert(p.clone());
+                    let _ = dec_req_tx.send(p.clone());
+                }
             }
-        }
-    };
+        };
 
     loop {
         // Drain any completed decodes first.
         let mut mix_dirty = false;
         while let Ok(res) = dec_res_rx.try_recv() {
             match res {
-                DecodeResult::Ready(p, stereo) => {
+                DecodeResult::Ready(p, stereo, wave) => {
                     in_flight.remove(&p);
-                    cache.insert(p, CacheEntry::Ready(stereo));
+                    cache.insert(p.clone(), CacheEntry::Ready(stereo));
+                    waves.lock().unwrap_or_else(|e| e.into_inner()).insert(p, wave);
                     mix_dirty = true;
                 }
                 DecodeResult::Pending(p) => {
@@ -573,9 +658,13 @@ fn worker(rx: mpsc::Receiver<Cmd>, state: Arc<Mutex<FilmAudioState>>) {
         }
         if mix_dirty {
             shared_mix.update(rebuild_mix(&plan, duration, &cache));
+            if let Some(ctx) = repaint.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                ctx.request_repaint();
+            }
         }
 
-        let has_pending = !in_flight.is_empty() || plan.iter().any(|c| matches!(cache.get(&c.path), Some(CacheEntry::Pending(_))));
+        let has_pending = !in_flight.is_empty()
+            || plan.iter().map(|c| &c.path).chain(watch_paths.iter()).any(|p| matches!(cache.get(p), Some(CacheEntry::Pending(_))));
         let cmd = if playing {
             match rx.recv_timeout(Duration::from_millis(20)) {
                 Ok(c) => Some(c),
@@ -597,16 +686,17 @@ fn worker(rx: mpsc::Receiver<Cmd>, state: Arc<Mutex<FilmAudioState>>) {
 
         if let Some(c) = cmd {
             match c {
-                Cmd::SetPlan { clips, duration: dur } => {
+                Cmd::SetPlan { clips, watch_paths: wp, duration: dur } => {
                     plan = clips;
+                    watch_paths = wp;
                     duration = dur.max(0.0);
-                    request_missing(&plan, &mut cache, &mut in_flight);
+                    request_missing(&plan, &watch_paths, &mut cache, &mut in_flight);
                     shared_mix.update(rebuild_mix(&plan, duration, &cache));
                 }
                 Cmd::PlayFrom { at, looping: lp, seq } => {
                     looping = lp;
                     offset = at.clamp(0.0, duration.max(0.0));
-                    request_missing(&plan, &mut cache, &mut in_flight);
+                    request_missing(&plan, &watch_paths, &mut cache, &mut in_flight);
                     shared_mix.update(rebuild_mix(&plan, duration, &cache));
                     if open(&mut device, &mut player, volume) {
                         let p = player.as_ref().unwrap();
@@ -681,7 +771,7 @@ fn worker(rx: mpsc::Receiver<Cmd>, state: Arc<Mutex<FilmAudioState>>) {
 
         // Re-check any pending FFmpeg WAV extractions periodically.
         if has_pending {
-            request_missing(&plan, &mut cache, &mut in_flight);
+            request_missing(&plan, &watch_paths, &mut cache, &mut in_flight);
         }
 
         // Update shared clock position while the sink is actively driving playback.
@@ -806,10 +896,12 @@ mod tests {
         }
         Sound { rate: 48_000, channels: 2, samples }.write(&wav, 16, &[]).unwrap();
         match decode_path(&wav) {
-            DecodeResult::Ready(_, stereo) => {
+            DecodeResult::Ready(_, stereo, wave) => {
                 assert_eq!(stereo.frames, n);
                 let peak = stereo.samples.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
                 assert!(peak > 0.45, "expected audible WAV peak, got {peak}");
+                assert!((wave.duration - 0.5).abs() < 1e-3);
+                assert!(wave.peak_in(0.1, 0.4) > 0.9);
             }
             _ => panic!("expected WAV file to decode immediately"),
         }
@@ -846,11 +938,13 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             match decode_path(&mp4) {
-                DecodeResult::Ready(_, stereo) => {
+                DecodeResult::Ready(_, stereo, wave) => {
                     assert!(stereo.frames >= 20_000, "got {} frames", stereo.frames);
                     let peak = stereo.samples.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
                     // FFmpeg lavfi `sine` defaults to ~0.1 amplitude (-20 dBFS).
                     assert!(peak > 0.05, "expected audible MP4 audio peak, got {peak}");
+                    assert!(wave.duration > 0.4);
+                    assert!(wave.peak_in(0.1, 0.3) > 0.5);
                     break;
                 }
                 DecodeResult::Pending(_) if Instant::now() < deadline => {
@@ -859,5 +953,31 @@ mod tests {
                 other => panic!("expected MP4 audio extraction to succeed, got {}", matches!(other, DecodeResult::Silent(_))),
             }
         }
+    }
+
+    #[test]
+    fn audio_wave_covers_full_multi_minute_track() {
+        // 150 seconds (2.5 minutes) at 48 kHz stereo: quiet at 0..30s, loud pulse at 120..145s.
+        let frames = MIX_RATE as usize * 150;
+        let mut samples = vec![0.0f32; frames * 2];
+        // Small signal in first 30s
+        for f in 0..(MIX_RATE as usize * 30) {
+            samples[f * 2] = 0.2;
+            samples[f * 2 + 1] = 0.2;
+        }
+        // Strong signal well past 2 minutes (120..145s)
+        for f in (MIX_RATE as usize * 120)..(MIX_RATE as usize * 145) {
+            samples[f * 2] = 0.8;
+            samples[f * 2 + 1] = 0.8;
+        }
+        let stereo = Stereo48k { samples, frames };
+        let wave = AudioWave::from_stereo(&stereo);
+        assert!((wave.duration - 150.0).abs() < 1e-3, "got {}", wave.duration);
+        assert!(wave.peaks.len() >= 3000, "expected high-res bins across 150s, got {}", wave.peaks.len());
+        // First 30s normalized ~0.25, silence at 60..90s is 0.0, 120..145s is 1.0, end 146..150s is 0.0.
+        assert!((wave.peak_in(5.0, 10.0) - 0.25).abs() < 0.02);
+        assert!(wave.peak_in(60.0, 80.0) < 0.01);
+        assert!(wave.peak_in(125.0, 140.0) > 0.95);
+        assert!(wave.peak_in(147.0, 149.0) < 0.01);
     }
 }

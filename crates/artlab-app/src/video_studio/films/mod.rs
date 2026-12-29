@@ -338,12 +338,51 @@ pub(crate) fn clip_file(studio: &Studio, clip: &artlab_core::films::FilmClip) ->
     clip.file.clone()
 }
 
+/// Decoded audio waveform peaks and real source duration for `clip`, once background decoding finishes.
+pub(crate) fn clip_wave(studio: &Studio, clip: &artlab_core::films::FilmClip) -> Option<std::sync::Arc<audio::AudioWave>> {
+    let path = clip_file(studio, clip)?;
+    studio.video.films.audio.wave(&path)
+}
+
+/// Real source media duration in seconds for `clip`, if it has a finite backing audio/video file.
+/// Reads only cached metadata / async-decoded audio waves (zero per-frame blocking I/O).
+pub(crate) fn clip_source_duration(studio: &mut Studio, clip: &artlab_core::films::FilmClip) -> Option<f64> {
+    if matches!(clip.kind, ClipKind::Picture | ClipKind::Title) || clip.is_planned() {
+        return None;
+    }
+    let path = clip_file(studio, clip)?;
+    if matches!(clip.kind, ClipKind::Audio | ClipKind::Music)
+        && let Some(w) = studio.video.films.audio.wave(&path)
+        && w.duration > 0.05
+    {
+        return Some(w.duration);
+    }
+    studio.meta.record(&path).and_then(|r| r.settings["seconds"].as_f64()).filter(|&s| s.is_finite() && s > 0.05)
+}
+
 /// Sync the live multi-track audio mixer with the open film's current video/audio clips and track mix state.
 /// Reads only `Studio::assets` and `FilmsState::info` (zero blocking I/O on the UI thread).
-pub(crate) fn sync_audio(studio: &mut Studio) {
+pub(crate) fn sync_audio(studio: &mut Studio, ctx: &egui::Context) {
     let plan = build_audio_plan(studio);
+    let watch = build_audio_watch_paths(studio);
     let dur = studio.video.films.info.duration();
-    studio.video.films.audio.set_plan(plan, dur);
+    studio.video.films.audio.set_plan(plan, watch, dur, ctx);
+}
+
+/// Every audio-track clip file path in the open film (including muted tracks), so waveforms decode for all of them.
+fn build_audio_watch_paths(studio: &Studio) -> Vec<PathBuf> {
+    let info = &studio.video.films.info;
+    let mut out = Vec::new();
+    for tr in info.tracks.iter().filter(|t| t.kind == TrackKind::Audio) {
+        for clip in info.clips.iter().filter(|c| c.track_id == tr.id) {
+            if let Some(p) = clip_file(studio, clip)
+                && !out.contains(&p)
+            {
+                out.push(p);
+            }
+        }
+    }
+    out
 }
 
 fn build_audio_plan(studio: &Studio) -> Vec<audio::AudioClipSpec> {
@@ -711,8 +750,19 @@ pub(crate) fn add_asset_to_track(studio: &mut Studio, a: &Asset, target_track: O
                 .map(String::from)
                 .or_else(|| fs.info.tracks.iter().rev().find(|t| t.kind == TrackKind::Audio).map(|t| t.id.clone()))
                 .unwrap_or_else(|| fs.info.add_track(TrackKind::Audio, Some("Music")));
-            let dur = fs.info.duration().max(15.0);
-            (ClipKind::Music, tid, dur, false)
+            let path = a.current(Step::Music).map(|rel| lib.abs(a, rel));
+            let secs = path
+                .as_deref()
+                .and_then(|p| {
+                    studio
+                        .meta
+                        .record(p)
+                        .and_then(|r| r.settings["seconds"].as_f64())
+                        .filter(|&s| s.is_finite() && s > 0.2)
+                        .or_else(|| artlab_core::sound::seconds_of(p).filter(|&s| s.is_finite() && s > 0.2))
+                })
+                .unwrap_or_else(|| fs.info.duration().max(15.0));
+            (ClipKind::Music, tid, secs, false)
         }
         _ => return,
     };
@@ -1389,5 +1439,67 @@ mod tests {
             std::thread::sleep(Duration::from_millis(15));
         }
         assert!(got_ready, "FilmPreviewCache should decode and settle frame 0");
+    }
+
+    #[test]
+    fn audio_spectrum_spans_full_multi_minute_track_and_respects_source_length() {
+        let px = 34.0f32;
+        // 150s (2.5-minute) track at default zoom => 5100 px wide (old 240-bar cap cut off at ~28.2s / 960 px).
+        let r = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(150.0 * px, 50.0));
+        let wave = audio::AudioWave { duration: 150.0, peaks: (0..3750).map(|i| if i > 3000 { 0.9 } else { 0.3 }).collect() };
+
+        // Full range: bars must extend past 30s all the way to ~150s.
+        let bars = timeline::audio_bar_layout(r, 0.0..=r.max.x, px, 0.0, false, 1.0, Some(&wave), Some(150.0), "m1");
+        assert!(bars.len() > 1200, "expected >1200 bars across 150s track, got {}", bars.len());
+        let last_sec = bars.last().unwrap().0 / px;
+        assert!(last_sec > 149.0, "spectrum must span full 150s track, stopped at {last_sec:.1}s");
+
+        // Viewport culling: scrolling to 120s..150s only builds bars in that window and uses the louder tail peaks.
+        let tail_bars = timeline::audio_bar_layout(r, (120.0 * px)..=(150.0 * px), px, 0.0, false, 1.0, Some(&wave), Some(150.0), "m1");
+        assert!(!tail_bars.is_empty() && tail_bars.len() < 300, "expected culled window, got {}", tail_bars.len());
+        assert!(tail_bars.first().unwrap().0 >= 119.5 * px);
+        assert!(tail_bars.last().unwrap().0 / px > 149.0);
+        let early_h = bars[10].1;
+        let late_h = tail_bars[tail_bars.len() / 2].1;
+        assert!(late_h > early_h * 1.5, "real waveform peaks should reflect louder 120..150s section ({late_h} vs {early_h})");
+
+        // Unlooped clip extended to 180s with a 120s source stops drawing bars at 120s; looped clip draws all 180s.
+        let long_r = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(180.0 * px, 50.0));
+        let wave_120 = audio::AudioWave { duration: 120.0, peaks: vec![0.6; 3000] };
+        let unlooped = timeline::audio_bar_layout(long_r, 0.0..=long_r.max.x, px, 0.0, false, 1.0, Some(&wave_120), Some(120.0), "m2");
+        let unlooped_end = unlooped.last().unwrap().0 / px;
+        assert!(unlooped_end <= 120.1 && unlooped_end > 119.0, "unlooped bars should stop at 120s, got {unlooped_end:.1}s");
+
+        let looped = timeline::audio_bar_layout(long_r, 0.0..=long_r.max.x, px, 0.0, true, 1.0, Some(&wave_120), Some(120.0), "m2");
+        let looped_end = looped.last().unwrap().0 / px;
+        assert!(looped_end > 179.0, "looped bars should continue to 180s, got {looped_end:.1}s");
+    }
+
+    #[test]
+    fn adding_music_asset_uses_real_song_duration() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut studio = test_studio(dir.path());
+        create_new(&mut studio, "Music Length Test");
+
+        let lib = studio.runner.library();
+        let mut song = lib.create(artlab_core::Have::Idea, Want::Music, "Long Score", "epic strings", 1, vec![Step::Music]).unwrap();
+        let rel = lib.next_version_path(&song, Step::Music, ".wav");
+        let wav_path = lib.abs(&song, &rel);
+        // Write a tiny valid WAV header and a provenance sidecar reporting 135.4 seconds.
+        artlab_core::sound::Sound { rate: 48_000, channels: 2, samples: vec![0.1; 4800] }.write(&wav_path, 16, &[]).unwrap();
+        let rec = artlab_core::provenance::Record::new(
+            "music",
+            "test",
+            artlab_core::provenance::FileRef::of(&wav_path).unwrap(),
+            &[],
+            serde_json::json!({ "seconds": 135.4 }),
+        );
+        rec.write().unwrap();
+        lib.set_step(&mut song, Step::Music, artlab_core::StepState::Done, Some(rel), Some(1.0)).unwrap();
+        studio.refresh_assets();
+
+        add_asset_to_film(&mut studio, &song);
+        let clip = studio.video.films.info.clips.iter().find(|c| c.kind == ClipKind::Music).expect("music clip added");
+        assert!((clip.duration - 135.4).abs() < 0.15, "expected real 135.4s duration, got {}", clip.duration);
     }
 }
