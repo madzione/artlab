@@ -72,10 +72,15 @@ impl Frames {
     /// Open `file`, decoding at most `max_w` wide.
     pub fn open(file: &Path, max_w: u32) -> anyhow::Result<Self> {
         let p = artlab_pipeline::probe_video(file)?;
+        Ok(Self::from_probe(file, p, max_w))
+    }
+
+    /// Construct from an already-completed [`artlab_pipeline::VideoProbe`] (off the UI thread).
+    pub fn from_probe(file: &Path, p: artlab_pipeline::VideoProbe, max_w: u32) -> Self {
         let scale = (max_w as f64 / p.width.max(1) as f64).min(1.0);
         let width = ((p.width as f64 * scale) as u32 / 2 * 2).max(2);
         let height = ((p.height as f64 * scale) as u32 / 2 * 2).max(2);
-        Ok(Self {
+        Self {
             file: file.to_path_buf(),
             width,
             height,
@@ -87,7 +92,21 @@ impl Frames {
             slots: Vec::new(),
             shown: None,
             error: None,
-        })
+        }
+    }
+
+    pub fn shown_index(&self) -> Option<u32> {
+        self.shown.map(|i| self.slots[i].index)
+    }
+
+    pub fn clear_shown(&mut self) {
+        self.shown = None;
+    }
+
+    pub fn is_ready_at(&self, ctx: &egui::Context, secs: f64) -> bool {
+        let want = self.index_at(secs);
+        let now = ctx.cumulative_frame_nr();
+        self.shown.is_some_and(|i| self.slots[i].index == want && self.slots[i].written + SETTLE <= now)
     }
 
     pub fn error(&self) -> Option<&str> {
@@ -105,11 +124,14 @@ impl Frames {
 
     fn start(&mut self, from: u32) {
         self.stream = None;
-        let at = from as f64 / self.fps;
-        let spawned = Command::new(artlab_engines::video::ffmpeg::program("ffmpeg"))
-            .args(["-hide_banner", "-loglevel", "error", "-nostdin"])
-            .arg("-ss")
-            .arg(format!("{at:.4}"))
+        let mut cmd = Command::new(artlab_engines::video::ffmpeg::program("ffmpeg"));
+        cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+        // Omit `-ss` for frame 0 so FFmpeg always decodes from the true initial frame without input-seek PTS quirks.
+        if from > 0 {
+            let at = from as f64 / self.fps;
+            cmd.arg("-ss").arg(format!("{at:.4}"));
+        }
+        let spawned = cmd
             .arg("-i")
             .arg(&self.file)
             .args(["-an", "-vf"])
@@ -150,6 +172,11 @@ impl Frames {
     pub fn frame_at(&mut self, ctx: &egui::Context, secs: f64) -> Option<&egui::TextureHandle> {
         let want = self.index_at(secs);
         let now = ctx.cumulative_frame_nr();
+        // Reuse an already-settled slot holding the exact requested frame (e.g. stepping back 1 frame or pre-warmed frame 0).
+        if let Some(hit) = self.slots.iter().position(|s| s.index == want && s.written + SETTLE <= now) {
+            self.shown = Some(hit);
+            return Some(&self.slots[hit].tex);
+        }
         // The newest slot written (the frame the picture is heading to).
         let newest = (0..self.slots.len()).max_by_key(|&i| self.slots[i].written);
         if newest.is_none_or(|i| self.slots[i].index != want) {
@@ -171,10 +198,7 @@ impl Frames {
 
     /// Takes decoded frames up to `want` and writes the last one into a slot not on screen.
     fn fetch(&mut self, ctx: &egui::Context, want: u32, now: u64) {
-        let behind = self
-            .stream
-            .as_ref()
-            .is_none_or(|s| want + 1 < s.next || (!s.eof && want > s.next + AHEAD as u32 * 2) || (s.eof && want + 1 < s.next));
+        let behind = self.stream.as_ref().is_none_or(|s| want < s.next || (!s.eof && want > s.next + AHEAD as u32 * 2));
         if behind && self.error.is_none() {
             self.start(want);
         }

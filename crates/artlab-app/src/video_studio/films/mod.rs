@@ -4,6 +4,7 @@
 
 mod audio;
 mod panel;
+mod preview;
 mod render_modal;
 mod timeline;
 
@@ -74,6 +75,7 @@ pub struct FilmsState {
     pub volume: f32,
     prev_volume: f32,
     audio: audio::FilmAudio,
+    pub(crate) preview: preview::FilmPreviewCache,
     /// Pixels per second along the multi-track timeline.
     pub px_per_sec: f32,
     /// Horizontal scroll offset of the timeline lanes.
@@ -138,6 +140,7 @@ impl FilmsState {
             volume: 1.0,
             prev_volume: 1.0,
             audio: audio::FilmAudio::new(),
+            preview: preview::FilmPreviewCache::new(),
             px_per_sec: 34.0,
             scroll_x: 0.0,
             stage_ratio: None,
@@ -157,6 +160,10 @@ impl FilmsState {
         self.playing = false;
         self.play_anchor = None;
         self.audio.pause();
+    }
+
+    pub fn release_preview(&mut self) {
+        self.preview.release_streams();
     }
 
     pub fn set_volume(&mut self, v: f32) {
@@ -386,6 +393,7 @@ fn load_into_state(fs: &mut FilmsState, a: &Asset) {
     let migrated = info.migrate_legacy_audio();
     fs.stop_playback();
     fs.audio.stop();
+    fs.preview.clear();
     fs.open = Some(a.id.clone());
     fs.title = a.name.clone();
     fs.info = info.clone();
@@ -1292,5 +1300,94 @@ mod tests {
         assert!(studio.video.films.volume <= 0.001);
         studio.video.films.toggle_mute();
         assert!((studio.video.films.volume - 0.65).abs() < 1e-4);
+    }
+
+    #[test]
+    fn preview_cut_boundary_selects_only_incoming_clip_and_decodes_true_initial_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut studio = test_studio(dir.path());
+        create_new(&mut studio, "Initial Frame Test");
+
+        // Create two back-to-back clips on V1: [0.0..5.0) and [5.0..10.0).
+        let s1_id = studio.video.films.info.clips[0].id.clone();
+        studio.video.films.info.clips[0].start = 0.0;
+        studio.video.films.info.clips[0].duration = 5.0;
+        let s2_id = studio.video.films.info.add_planned_shot(ShotGenMode::Text, Some("Shot 2"), "Second", 5.0);
+
+        // At t = 0.0 => only Shot 1.
+        let at0 = timeline::active_video_clips(&studio, 0.0);
+        assert_eq!(at0.len(), 1);
+        assert_eq!(at0[0].2.id, s1_id);
+
+        // At exact cut boundary t = 5.0 => ONLY Shot 2 (never both Shot 1 and Shot 2!).
+        let at5 = timeline::active_video_clips(&studio, 5.0);
+        assert_eq!(at5.len(), 1, "at cut boundary only incoming clip should be active");
+        assert_eq!(at5[0].2.id, s2_id);
+
+        // At exact end of film t = 10.0 => Shot 2 still holds its final frame.
+        let at10 = timeline::active_video_clips(&studio, 10.0);
+        assert_eq!(at10.len(), 1);
+        assert_eq!(at10[0].2.id, s2_id);
+
+        // Verify real FFmpeg decoding returns true frame 0 (red) and never skips to later frames (blue).
+        if !artlab_engines::video::ffmpeg::available() {
+            return;
+        }
+        let clip_path = dir.path().join("red_then_blue.mp4");
+        // Frame 0 is red; frames 1..23 are blue (1 second @ 24 fps).
+        let red_png = dir.path().join("f000.png");
+        let blue_png = dir.path().join("blue.png");
+        image::RgbaImage::from_pixel(64, 64, image::Rgba([240, 20, 20, 255])).save(&red_png).unwrap();
+        image::RgbaImage::from_pixel(64, 64, image::Rgba([20, 40, 240, 255])).save(&blue_png).unwrap();
+        let list = dir.path().join("frames.txt");
+        let mut concat = format!("file '{}'\nduration 0.0416667\n", red_png.display());
+        for _ in 1..24 {
+            concat.push_str(&format!("file '{}'\nduration 0.0416667\n", blue_png.display()));
+        }
+        concat.push_str(&format!("file '{}'\n", blue_png.display()));
+        std::fs::write(&list, concat).unwrap();
+        let st = std::process::Command::new(artlab_engines::video::ffmpeg::program("ffmpeg"))
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i"])
+            .arg(&list)
+            .args(["-r", "24", "-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .arg(&clip_path)
+            .status()
+            .unwrap();
+        assert!(st.success(), "ffmpeg should create test clip");
+
+        let ctx = egui::Context::default();
+        let mut cache = preview::FilmPreviewCache::new();
+        let mut got_ready = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |_ui| {
+                if let preview::PreviewFrame::Ready(_) = cache.frame_at(&ctx, &clip_path, 0.0) {
+                    got_ready = true;
+                }
+            });
+            for deltas in out.textures_delta.set.values() {
+                for delta in deltas {
+                    if let egui::ImageData::Color(img) = &delta.image
+                        && img.size == [64, 64]
+                    {
+                        let px = img.pixels[img.pixels.len() / 2];
+                        assert!(
+                            px.r() > 150 && px.b() < 100,
+                            "initial frame at t=0.0 must be red frame 0, got rgba=({}, {}, {}, {})",
+                            px.r(),
+                            px.g(),
+                            px.b(),
+                            px.a()
+                        );
+                    }
+                }
+            }
+            out.textures_delta.clear();
+            if got_ready {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(got_ready, "FilmPreviewCache should decode and settle frame 0");
     }
 }

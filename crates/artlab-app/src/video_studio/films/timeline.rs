@@ -231,18 +231,33 @@ fn preview_stage(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Context, r:
                 }
             } else if let Some(path) = clip_file(studio, clip) {
                 let local_t = (t - clip.start + clip.trim_in).max(0.0);
-                // Decode live frame through the shared Video studio frame decoder when open, else show poster immediately.
-                if !studio.video.play.has(&path) {
-                    studio.video.play.open(&path);
-                }
-                studio.video.play.seek(local_t);
-                if let Some(tex) = studio.video.play.frames.as_mut().and_then(|f| f.frame_at(ctx, local_t).cloned()) {
-                    crate::ui::picture_in(ui, &tex, screen_r, false);
-                } else if let Some(poster) = super::super::poster(&path).and_then(|p| thumb(ctx, &mut studio.textures, &p, 768)) {
-                    crate::ui::picture_in(ui, &poster, screen_r, false);
+                match studio.video.films.preview.frame_at(ctx, &path, local_t) {
+                    super::preview::PreviewFrame::Ready(tex) => {
+                        crate::ui::picture_in(ui, &tex, screen_r, false);
+                    }
+                    super::preview::PreviewFrame::Loading => {
+                        // Keep clean dark FILM_BG while frame 0 decodes instead of flashing a mid-clip poster.
+                    }
+                    super::preview::PreviewFrame::Error(err) => {
+                        if let Some(poster) = super::super::poster(&path).and_then(|p| thumb(ctx, &mut studio.textures, &p, 768)) {
+                            crate::ui::picture_in(ui, &poster, screen_r, false);
+                        } else {
+                            ui.painter().text(
+                                screen_r.center(),
+                                Align2::CENTER_CENTER,
+                                truncate(&err, 64),
+                                FontId::proportional(12.0),
+                                *TEXT3,
+                            );
+                        }
+                    }
                 }
             }
         }
+
+        // Pre-warm the next upcoming video clip's initial frame (and first clip when looping near EOF)
+        // so clip transitions display frame 0 immediately without any flash or decode stall.
+        prewarm_upcoming_clips(studio, ctx, t);
 
         // Top-left active shot overlay pill
         let badge = badge_parts.join("  +  ");
@@ -336,19 +351,71 @@ fn preview_stage(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Context, r:
     });
 }
 
-fn active_video_clips(studio: &Studio, t: f64) -> Vec<(String, Option<usize>, artlab_core::films::FilmClip)> {
+pub(super) fn active_video_clips(studio: &Studio, t: f64) -> Vec<(String, Option<usize>, artlab_core::films::FilmClip)> {
     let info = &studio.video.films.info;
     let story = info.story_shot_indices();
     let mut out = Vec::new();
     for tr in info.tracks.iter().filter(|tr| tr.kind == TrackKind::Video && tr.visible).rev() {
+        // Use half-open [start, end) intervals so cut boundaries (clip1.end == clip2.start) match ONLY the incoming clip.
+        let mut matched_any = false;
         for (ci, clip) in info.clips.iter().enumerate() {
-            if clip.track_id == tr.id && t >= clip.start && t <= clip.end() {
+            if clip.track_id == tr.id && t >= clip.start && t < clip.end() {
                 let snum = if tr.story { story.iter().position(|&x| x == ci).map(|p| p + 1) } else { None };
                 out.push((tr.code.clone(), snum, clip.clone()));
+                matched_any = true;
+            }
+        }
+        // When parked at the exact end of the track/film with no incoming clip, hold the final frame of the ending clip.
+        if !matched_any {
+            for (ci, clip) in info.clips.iter().enumerate() {
+                if clip.track_id == tr.id && t >= clip.start && (t - clip.end()).abs() <= 1e-4 {
+                    let snum = if tr.story { story.iter().position(|&x| x == ci).map(|p| p + 1) } else { None };
+                    out.push((tr.code.clone(), snum, clip.clone()));
+                    break;
+                }
             }
         }
     }
     out
+}
+
+fn prewarm_upcoming_clips(studio: &mut Studio, ctx: &egui::Context, t: f64) {
+    let info = &studio.video.films.info;
+    let lookahead = 2.0;
+    let dur = info.duration();
+    let looping = studio.video.films.looping;
+    let mut targets: Vec<(std::path::PathBuf, f64)> = Vec::new();
+
+    for tr in info.tracks.iter().filter(|tr| tr.kind == TrackKind::Video && tr.visible) {
+        let next = info
+            .clips
+            .iter()
+            .filter(|c| c.track_id == tr.id && c.kind == ClipKind::Shot && !c.is_planned() && c.start > t && c.start <= t + lookahead)
+            .min_by(|a, b| a.start.total_cmp(&b.start));
+        if let Some(c) = next
+            && let Some(p) = clip_file(studio, c)
+            && !targets.iter().any(|(ep, _)| ep == &p)
+        {
+            targets.push((p, c.trim_in.max(0.0)));
+        }
+        if looping && dur > 0.5 && t >= dur - lookahead {
+            let first = info
+                .clips
+                .iter()
+                .filter(|c| c.track_id == tr.id && c.kind == ClipKind::Shot && !c.is_planned())
+                .min_by(|a, b| a.start.total_cmp(&b.start));
+            if let Some(c) = first
+                && let Some(p) = clip_file(studio, c)
+                && !targets.iter().any(|(ep, _)| ep == &p)
+            {
+                targets.push((p, c.trim_in.max(0.0)));
+            }
+        }
+    }
+
+    for (path, at) in targets.into_iter().take(2) {
+        studio.video.films.preview.prewarm(ctx, &path, at);
+    }
 }
 
 fn jump_cut(studio: &mut Studio, dir: i32) {

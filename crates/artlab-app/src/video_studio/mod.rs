@@ -307,6 +307,7 @@ fn rail(root: &mut egui::Ui, studio: &mut Studio) {
                 if studio.video.tool == VideoPanel::Films {
                     films::keep(studio);
                     studio.video.films.stop_playback();
+                    studio.video.films.release_preview();
                 } else if t == VideoPanel::Films {
                     studio.video.play.pause_and_release();
                 }
