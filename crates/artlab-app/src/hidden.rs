@@ -108,7 +108,8 @@ fn in_use(studio: &Studio, a: &Asset) -> bool {
         || words(&v.films.info.look)
         || words(&v.films.title)
         || words(&v.films.new_title)
-        || v.films.renaming_track.as_ref().is_some_and(|(_, t)| words(t));
+        || v.films.renaming_track.as_ref().is_some_and(|(_, t)| words(t))
+        || v.films.renaming_group.as_ref().is_some_and(|(_, t)| words(t));
     shown
         || style
         || film_in_use

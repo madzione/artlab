@@ -1418,7 +1418,7 @@ async fn run_film_shot(s: &Shared, id: TaskId, film_id: &str, clip_id: &str, ass
         }
     };
     run_video(s, id, asset_id, &job).await;
-    // Update the film clip's duration to match the freshly generated video if available.
+    // Update the film clip's duration to match the freshly generated video and auto-group its clip audio line when it has sound.
     if let Ok(a) = lib.load(asset_id)
         && let Some(rel) = a.current(Step::Video)
     {
@@ -1427,8 +1427,13 @@ async fn run_film_shot(s: &Shared, id: TaskId, film_id: &str, clip_id: &str, ass
             && probe.seconds > 0.2
         {
             let _ = lib.change_film(film_id, |f| {
+                let mut has_non_silent = false;
                 if let Some(c) = f.clips.iter_mut().find(|c| c.id == clip_id) {
                     c.duration = (probe.seconds * 10.0).round() / 10.0;
+                    has_non_silent = probe.has_sound && !c.silent;
+                }
+                if has_non_silent {
+                    f.ensure_clip_audio(clip_id);
                 }
                 Ok(())
             });

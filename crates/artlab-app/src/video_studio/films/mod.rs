@@ -10,7 +10,7 @@ mod timeline;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use artlab_core::films::{ClipAudioMode, ClipKind, FilmInfo, FilmRefKind, FrameSource, ShotGenMode, TrackKind};
+use artlab_core::films::{ClipKind, FilmInfo, FilmRefKind, FrameSource, ShotGenMode, TrackKind};
 use artlab_core::plan::{Step, Want};
 use artlab_core::{Asset, AssetId};
 use artlab_pipeline::{RenderFilm, TaskId};
@@ -58,8 +58,12 @@ pub struct FilmsState {
     seen_title: String,
     seen_info: FilmInfo,
     typed: Option<Instant>,
-    /// Selected clip id on the timeline.
+    /// Primary selected clip id on the timeline (inspected in the Shot tab).
     pub selected_clip: Option<String>,
+    /// Multi-selected clip ids on the timeline (for grouping clips across tracks).
+    pub selected_clips: Vec<String>,
+    /// Multi-selected track ids in the track header column (for grouping tracks).
+    pub selected_tracks: Vec<String>,
     /// Current film timeline playhead in seconds.
     pub playhead: f64,
     /// Whether the film preview is playing forward across shots.
@@ -78,18 +82,31 @@ pub struct FilmsState {
     pub stage_ratio: Option<f32>,
     /// Collapsible "Join transition & clip audio" section in the Shot tab.
     pub mix_open: bool,
-    /// Active drag interaction on the timeline: `(clip_id, mode, start_pointer_x, orig_start, orig_dur)`.
-    pub drag: Option<(String, DragKind, f32, f64, f64)>,
+    /// Active drag interaction on the timeline.
+    pub drag: Option<ClipDrag>,
     /// Active Gallery picker modal inside Films.
     pub picking: Option<FilmPick>,
     /// Track currently being renamed inline: `(track_id, draft_name)`.
     pub renaming_track: Option<(String, String)>,
+    /// Track group currently being renamed inline: `(group_id, draft_name)`.
+    pub renaming_group: Option<(String, String)>,
     /// New film title draft when creating a film from the inline bar.
     pub new_title: String,
     /// Render modal state.
     pub render: RenderFilm,
     pub render_open: bool,
     pub render_task: Option<TaskId>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClipDrag {
+    pub clip_id: String,
+    pub kind: DragKind,
+    pub start_x: f32,
+    pub orig_start: f64,
+    pub orig_dur: f64,
+    /// Original `(clip_id, start, duration, trim_in)` of every clip moving/trimming with this drag.
+    pub group_orig: Vec<(String, f64, f64, f64)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,6 +129,8 @@ impl FilmsState {
             seen_info: FilmInfo::default(),
             typed: None,
             selected_clip: None,
+            selected_clips: Vec::new(),
+            selected_tracks: Vec::new(),
             playhead: 0.0,
             playing: false,
             play_anchor: None,
@@ -126,6 +145,7 @@ impl FilmsState {
             drag: None,
             picking: None,
             renaming_track: None,
+            renaming_group: None,
             new_title: String::new(),
             render: RenderFilm::default(),
             render_open: false,
@@ -323,30 +343,7 @@ fn build_audio_plan(studio: &Studio) -> Vec<audio::AudioClipSpec> {
     let info = &studio.video.films.info;
     let mut out = Vec::new();
 
-    // Embedded audio from visible video shots whose audio mode is Keep.
-    for tr in info.tracks.iter().filter(|t| t.kind == TrackKind::Video && t.visible) {
-        for clip in info.clips.iter().filter(|c| c.track_id == tr.id) {
-            if clip.kind != ClipKind::Shot || clip.is_planned() || clip.audio_mode != ClipAudioMode::Keep || clip.volume <= 0.005 {
-                continue;
-            }
-            let Some(path) = clip_file(studio, clip) else { continue };
-            out.push(audio::AudioClipSpec {
-                path,
-                start: clip.start,
-                duration: clip.duration,
-                trim_in: clip.trim_in,
-                volume: clip.volume.clamp(0.0, 2.0),
-                fade_in: clip.fade_in,
-                fade_out: clip.fade_out,
-                pan: clip.pan,
-                looped: false,
-                duck: false,
-                is_voice: true,
-            });
-        }
-    }
-
-    // Active audio tracks (A1–A3 and any added audio tracks), respecting Mute & Solo.
+    // Active audio tracks (A1–A3 and any added audio tracks — including auto-grouped clip audio), respecting Mute & Solo.
     for tr in info.tracks.iter().filter(|t| t.kind == TrackKind::Audio && info.audio_track_active(&t.id)) {
         for clip in info.clips.iter().filter(|c| c.track_id == tr.id) {
             let eff_vol = (clip.volume * tr.volume).clamp(0.0, 2.0);
@@ -385,19 +382,25 @@ pub(crate) fn show_film(studio: &mut Studio, film_id: &str) {
 }
 
 fn load_into_state(fs: &mut FilmsState, a: &Asset) {
-    let info = a.film.clone().unwrap_or_default();
+    let mut info = a.film.clone().unwrap_or_default();
+    let migrated = info.migrate_legacy_audio();
     fs.stop_playback();
     fs.audio.stop();
     fs.open = Some(a.id.clone());
     fs.title = a.name.clone();
     fs.info = info.clone();
     fs.disk_title = a.name.clone();
-    fs.disk_info = info.clone();
+    // If legacy clips were migrated on load, let auto-save persist the clean grouped layout.
+    fs.disk_info = if migrated { FilmInfo::default() } else { info.clone() };
     fs.seen_title = a.name.clone();
     fs.seen_info = info;
-    fs.typed = None;
+    fs.typed = migrated.then(Instant::now);
     fs.playhead = 0.0;
     fs.selected_clip = fs.info.story_shot_indices().first().map(|&i| fs.info.clips[i].id.clone());
+    fs.selected_clips = fs.selected_clip.iter().cloned().collect();
+    fs.selected_tracks.clear();
+    fs.renaming_track = None;
+    fs.renaming_group = None;
 }
 
 /// Ensure a film is loaded when entering Films if one exists, and sync any external changes (e.g. a shot finishing).
@@ -497,22 +500,62 @@ pub(crate) fn create_new(studio: &mut Studio, title: &str) {
     }
 }
 
-/// Remove a clip (story shot, overlay, title, or audio clip) from the open film's timeline and persist immediately.
+/// Select a single clip on the timeline (clearing multi-selection).
+pub(crate) fn select_single_clip(fs: &mut FilmsState, clip_id: Option<String>) {
+    fs.selected_clip = clip_id.clone();
+    fs.selected_clips = clip_id.into_iter().collect();
+}
+
+/// Remove a clip (and any clips grouped with it) from the open film's timeline and persist immediately.
 pub(crate) fn remove_clip(studio: &mut Studio, clip_id: &str) {
-    let Some(idx) = studio.video.films.info.clips.iter().position(|c| c.id == clip_id) else {
+    remove_clips_impl(studio, clip_id, true);
+}
+
+/// Remove only `clip_id` (leaving any grouped partner clips intact) and persist immediately.
+pub(crate) fn remove_single_clip(studio: &mut Studio, clip_id: &str) {
+    remove_clips_impl(studio, clip_id, false);
+}
+
+fn remove_clips_impl(studio: &mut Studio, clip_id: &str, include_group: bool) {
+    let Some(primary) = studio.video.films.info.clips.iter().find(|c| c.id == clip_id).cloned() else {
         return;
     };
-    let removed = studio.video.films.info.clips.remove(idx);
-    // If a V1 story shot was removed, close the gap for following story shots so the chain stays contiguous.
-    let is_story = studio.video.films.info.tracks.iter().any(|t| t.id == removed.track_id && t.story);
-    if is_story {
+    let to_remove: Vec<String> = if include_group { studio.video.films.info.group_members(clip_id) } else { vec![clip_id.to_string()] };
+    let removed_story = studio
+        .video
+        .films
+        .info
+        .clips
+        .iter()
+        .find(|c| to_remove.contains(&c.id) && studio.video.films.info.tracks.iter().any(|t| t.id == c.track_id && t.story))
+        .cloned();
+
+    studio.video.films.info.clips.retain(|c| !to_remove.contains(&c.id));
+    studio.video.films.info.prune_singleton_clip_groups();
+
+    // If a V1 story shot was removed, close the gap for following story shots (and any clips grouped with them).
+    if let Some(removed) = removed_story {
         let gap = removed.duration.max(0.0);
-        for c in studio.video.films.info.clips.iter_mut().filter(|c| c.track_id == removed.track_id && c.start >= removed.end() - 0.05) {
-            c.start = ((c.start - gap).max(0.0) * 10.0).round() / 10.0;
+        let shifted_groups: std::collections::HashSet<String> = studio
+            .video
+            .films
+            .info
+            .clips
+            .iter()
+            .filter(|c| c.track_id == removed.track_id && c.start >= removed.end() - 0.05)
+            .filter_map(|c| c.group_id.clone())
+            .collect();
+        for c in &mut studio.video.films.info.clips {
+            let is_following_story = c.track_id == removed.track_id && c.start >= removed.end() - 0.05;
+            let in_shifted_group = c.group_id.as_deref().is_some_and(|g| shifted_groups.contains(g));
+            if is_following_story || in_shifted_group {
+                c.start = ((c.start - gap).max(0.0) * 10.0).round() / 10.0;
+            }
         }
     }
-    if studio.video.films.selected_clip.as_deref() == Some(clip_id) {
-        studio.video.films.selected_clip = studio
+    studio.video.films.selected_clips.retain(|id| !to_remove.contains(id));
+    if studio.video.films.selected_clip.as_deref().is_some_and(|id| to_remove.iter().any(|r| r == id)) {
+        let next = studio
             .video
             .films
             .info
@@ -520,13 +563,19 @@ pub(crate) fn remove_clip(studio: &mut Studio, clip_id: &str) {
             .first()
             .map(|&i| studio.video.films.info.clips[i].id.clone())
             .or_else(|| studio.video.films.info.clips.first().map(|c| c.id.clone()));
+        select_single_clip(&mut studio.video.films, next);
     }
     let dur = studio.video.films.info.duration();
     if studio.video.films.playhead > dur {
         studio.video.films.seek(dur);
     }
     keep(studio);
-    studio.toast(format!("Removed \"{}\" from timeline", removed.name), false);
+    let what = if to_remove.len() > 1 {
+        format!("Removed \"{}\" and {} grouped clip{}", primary.name, to_remove.len() - 1, if to_remove.len() == 2 { "" } else { "s" })
+    } else {
+        format!("Removed \"{}\" from timeline", primary.name)
+    };
+    studio.toast(what, false);
 }
 
 /// Queue generation for one shot on the open film.
@@ -587,10 +636,12 @@ pub(crate) fn remove_track(studio: &mut Studio, track_id: &str) {
     if studio.video.films.renaming_track.as_ref().is_some_and(|(id, _)| id == track_id) {
         studio.video.films.renaming_track = None;
     }
+    studio.video.films.selected_tracks.retain(|id| id != track_id);
+    studio.video.films.selected_clips.retain(|id| studio.video.films.info.clips.iter().any(|c| &c.id == id));
     if let Some(sel) = &studio.video.films.selected_clip
         && !studio.video.films.info.clips.iter().any(|c| &c.id == sel)
     {
-        studio.video.films.selected_clip = studio
+        let next = studio
             .video
             .films
             .info
@@ -598,6 +649,7 @@ pub(crate) fn remove_track(studio: &mut Studio, track_id: &str) {
             .first()
             .map(|&i| studio.video.films.info.clips[i].id.clone())
             .or_else(|| studio.video.films.info.clips.first().map(|c| c.id.clone()));
+        select_single_clip(&mut studio.video.films, next);
     }
     keep(studio);
     studio.toast(format!("Removed track {name}"), false);
@@ -616,7 +668,7 @@ pub(crate) fn add_asset_to_track(studio: &mut Studio, a: &Asset, target_track: O
     let lib = studio.runner.library();
     let explicit_kind = target_track.and_then(|tid| fs.info.tracks.iter().find(|t| t.id == tid).map(|t| t.kind));
 
-    let (kind, track_id, dur) = match (a.want, explicit_kind) {
+    let (kind, track_id, dur, with_audio) = match (a.want, explicit_kind) {
         (Want::Video, Some(TrackKind::Audio)) => {
             let secs = a
                 .current(Step::Video)
@@ -624,7 +676,7 @@ pub(crate) fn add_asset_to_track(studio: &mut Studio, a: &Asset, target_track: O
                 .and_then(|r| r.settings["seconds"].as_f64())
                 .filter(|&s| s > 0.2)
                 .unwrap_or(5.0);
-            (ClipKind::Audio, target_track.unwrap().to_string(), secs)
+            (ClipKind::Audio, target_track.unwrap().to_string(), secs, false)
         }
         (Want::Video, _) => {
             let tid = target_track
@@ -632,13 +684,10 @@ pub(crate) fn add_asset_to_track(studio: &mut Studio, a: &Asset, target_track: O
                 .map(String::from)
                 .or_else(|| fs.info.story_track_id().map(String::from))
                 .unwrap_or_else(|| fs.info.add_track(TrackKind::Video, Some("Story shots")));
-            let secs = a
-                .current(Step::Video)
-                .and_then(|rel| studio.meta.record(&lib.abs(a, rel)))
-                .and_then(|r| r.settings["seconds"].as_f64())
-                .filter(|&s| s > 0.2)
-                .unwrap_or(5.0);
-            (ClipKind::Shot, tid, secs)
+            let rec = a.current(Step::Video).and_then(|rel| studio.meta.record(&lib.abs(a, rel)));
+            let secs = rec.as_ref().and_then(|r| r.settings["seconds"].as_f64()).filter(|&s| s > 0.2).unwrap_or(5.0);
+            let has_sound = rec.as_ref().and_then(|r| r.settings["sound"].as_bool()) != Some(false);
+            (ClipKind::Shot, tid, secs, has_sound)
         }
         (Want::Picture, _) => {
             let tid = target_track
@@ -646,7 +695,7 @@ pub(crate) fn add_asset_to_track(studio: &mut Studio, a: &Asset, target_track: O
                 .map(String::from)
                 .or_else(|| fs.info.tracks.iter().find(|t| t.kind == TrackKind::Video && !t.story).map(|t| t.id.clone()))
                 .unwrap_or_else(|| fs.info.add_track(TrackKind::Video, Some("Cutaways & titles")));
-            (ClipKind::Picture, tid, 3.5)
+            (ClipKind::Picture, tid, 3.5, false)
         }
         (Want::Music, _) => {
             let tid = target_track
@@ -655,31 +704,46 @@ pub(crate) fn add_asset_to_track(studio: &mut Studio, a: &Asset, target_track: O
                 .or_else(|| fs.info.tracks.iter().rev().find(|t| t.kind == TrackKind::Audio).map(|t| t.id.clone()))
                 .unwrap_or_else(|| fs.info.add_track(TrackKind::Audio, Some("Music")));
             let dur = fs.info.duration().max(15.0);
-            (ClipKind::Music, tid, dur)
+            (ClipKind::Music, tid, dur, false)
         }
         _ => return,
     };
     let track_code = fs.info.tracks.iter().find(|t| t.id == track_id).map(|t| t.code.clone()).unwrap_or_default();
     let end_on_track =
         fs.info.clips.iter().filter(|c| c.track_id == track_id).map(artlab_core::films::FilmClip::end).fold(0.0_f64, f64::max);
-    let id = fs.info.next_id("c");
     let start = (end_on_track * 10.0).round() / 10.0;
-    fs.info.clips.push(artlab_core::films::FilmClip {
-        id: id.clone(),
-        track_id,
-        kind,
-        name: a.name.clone(),
-        start,
-        duration: (dur * 10.0).round() / 10.0,
-        asset: Some(a.id.clone()),
-        duck: kind == ClipKind::Music,
-        volume: if kind == ClipKind::Music { 0.55 } else { 0.9 },
-        ..Default::default()
-    });
-    fs.selected_clip = Some(id);
+    let rounded_dur = (dur * 10.0).round() / 10.0;
+    let (id, paired_audio_track) = if kind == ClipKind::Shot {
+        let (vid_id, a_id) = fs.info.add_video_clip(track_id, a.name.clone(), start, rounded_dur, Some(a.id.clone()), None, with_audio);
+        let a_code = a_id
+            .and_then(|aid| fs.info.clips.iter().find(|c| c.id == aid))
+            .and_then(|c| fs.info.tracks.iter().find(|t| t.id == c.track_id))
+            .map(|t| t.code.clone());
+        (vid_id, a_code)
+    } else {
+        let id = fs.info.next_id("c");
+        fs.info.clips.push(artlab_core::films::FilmClip {
+            id: id.clone(),
+            track_id,
+            kind,
+            name: a.name.clone(),
+            start,
+            duration: rounded_dur,
+            asset: Some(a.id.clone()),
+            duck: kind == ClipKind::Music,
+            volume: if kind == ClipKind::Music { 0.55 } else { 0.9 },
+            ..Default::default()
+        });
+        (id, None)
+    };
+    select_single_clip(fs, Some(id));
     fs.tab = FilmTab::Shot;
     keep(studio);
-    studio.toast(format!("Added \"{}\" to {track_code}", a.name), false);
+    if let Some(ac) = paired_audio_track {
+        studio.toast(format!("Added \"{}\" to {track_code} (audio grouped on {ac})", a.name), false);
+    } else {
+        studio.toast(format!("Added \"{}\" to {track_code}", a.name), false);
+    }
 }
 
 /// Pin an asset (picture, video or music) into the open film's `@cast` references.
@@ -979,9 +1043,7 @@ mod tests {
     use artlab_core::Settings;
 
     fn test_studio(dir: &std::path::Path) -> Studio {
-        let mut s = Settings::default();
-        s.library_dir = dir.join("lib");
-        s.models_dir = dir.join("models");
+        let s = Settings { library_dir: dir.join("lib"), models_dir: dir.join("models"), ..Default::default() };
         let cfg = dir.join("settings.json");
         s.save_to(&cfg).unwrap();
         Studio::for_test(cfg).unwrap()
@@ -1150,7 +1212,7 @@ mod tests {
     }
 
     #[test]
-    fn film_audio_plan_respects_keep_mute_unlink_and_track_solo() {
+    fn film_audio_plan_respects_grouped_clip_audio_and_track_mute_solo() {
         let dir = tempfile::tempdir().unwrap();
         let mut studio = test_studio(dir.path());
         create_new(&mut studio, "Audio Mix Test");
@@ -1159,10 +1221,15 @@ mod tests {
         let music_path = dir.path().join("score.wav");
         let sfx_path = dir.path().join("wind.wav");
 
-        // Configure shot 1 on V1 with a concrete file and Keep audio.
+        // Configure shot 1 on V1 with a concrete file and auto-group its audio clip onto A1.
         let s1_id = studio.video.films.info.clips[0].id.clone();
         studio.video.films.info.clips[0].file = Some(shot_path.clone());
         studio.video.films.info.clips[0].volume = 0.8;
+        let a1_clip_id = studio.video.films.info.ensure_clip_audio(&s1_id).expect("paired audio clip on A1");
+        assert_eq!(
+            studio.video.films.info.clips.iter().find(|c| c.id == s1_id).unwrap().group_id,
+            studio.video.films.info.clips.iter().find(|c| c.id == a1_clip_id).unwrap().group_id
+        );
 
         // Add music on A3 and SFX on A2.
         let m_id = studio.video.films.info.next_id("c");
@@ -1192,25 +1259,31 @@ mod tests {
             ..Default::default()
         });
 
-        // All 3 clips present initially.
+        // All 3 audio clips present initially (shot audio on A1 with A1 default track volume 0.95 => 0.8 * 0.95 = 0.76).
         let plan = build_audio_plan(&studio);
         assert_eq!(plan.len(), 3);
-        assert!(plan.iter().any(|c| c.path == shot_path && c.is_voice && (c.volume - 0.8).abs() < 1e-4));
+        assert!(plan.iter().any(|c| c.path == shot_path && c.is_voice && (c.volume - 0.76).abs() < 1e-3));
         // A3 default track volume is 0.55 => effective volume 0.6 * 0.55 = 0.33.
         assert!(plan.iter().any(|c| c.path == music_path && c.duck && c.looped && (c.volume - 0.33).abs() < 1e-3));
         assert!(plan.iter().any(|c| c.path == sfx_path));
 
-        // Muting V1 shot's own audio drops shot_path from plan.
-        studio.video.films.info.clips.iter_mut().find(|c| c.id == s1_id).unwrap().audio_mode = ClipAudioMode::Mute;
+        // Muting A1 (or a track group containing A1) excludes the grouped shot audio from the plan.
+        let tg = studio.video.films.info.group_tracks(&["v1".into(), "a1".into()], Some("Shot Group")).unwrap();
+        studio.video.films.info.set_track_group_muted(&tg, true);
         let plan = build_audio_plan(&studio);
         assert!(!plan.iter().any(|c| c.path == shot_path));
         assert_eq!(plan.len(), 2);
+        studio.video.films.info.set_track_group_muted(&tg, false);
 
-        // Soloing A3 excludes A2 (Wind).
+        // Soloing A3 excludes A1 and A2.
         studio.video.films.info.tracks.iter_mut().find(|t| t.id == "a3").unwrap().solo = true;
         let plan = build_audio_plan(&studio);
         assert_eq!(plan.len(), 1);
         assert_eq!(plan[0].path, music_path);
+
+        // Removing Shot 1 also removes its grouped audio clip on A1.
+        remove_clip(&mut studio, &s1_id);
+        assert!(studio.video.films.info.clips.iter().all(|c| c.id != s1_id && c.id != a1_clip_id));
 
         // Volume and mute toggle preserve previous non-zero volume.
         studio.video.films.set_volume(0.65);

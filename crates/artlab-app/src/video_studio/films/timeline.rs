@@ -2,11 +2,14 @@
 //! multi-track video/audio timeline below (`V2 Cutaways & titles`, `V1 Story shots` with generation
 //! mode badges & continuity connectors, `A1–A3` audio tracks with Mute/Solo/Volume/Unlink).
 
-use artlab_core::films::{ClipAudioMode, ClipKind, FrameSource, ShotGenMode, TrackKind, Transition};
+use artlab_core::films::{ClipKind, FrameSource, ShotGenMode, TrackKind, Transition};
 use bevy_egui::egui;
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
 
-use super::{DragKind, FilmPick, FilmTab, clip_file, clock, keep, open_render, remove_clip, remove_track, vol_db};
+use super::{
+    ClipDrag, DragKind, FilmPick, FilmTab, clip_file, clock, keep, open_render, remove_clip, remove_single_clip, remove_track,
+    select_single_clip, vol_db,
+};
 use crate::state::Studio;
 use crate::theme::{
     self, ACCENT, BAD, CARD, CARD_HI, EDGE, FILM_BG, HAIR, INFO, LINE, OK, OVER, PANEL, PICKED, SIDE, TEXT, TEXT2, TEXT3, WARN, icon,
@@ -40,13 +43,31 @@ pub(crate) fn show(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Context, 
     }
     studio.video.films.tick_playback(ctx);
 
-    // Delete / Backspace removes the selected clip when not typing in a text field.
+    // Delete / Backspace removes the selected clip (and its group); Ctrl+G / Ctrl+Shift+G group or ungroup.
     let typing = ctx.memory(|m| m.focused().is_some());
-    if !typing
-        && ctx.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
-        && let Some(cid) = studio.video.films.selected_clip.clone()
-    {
-        remove_clip(studio, &cid);
+    if !typing {
+        if ctx.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
+            && let Some(cid) = studio.video.films.selected_clip.clone()
+        {
+            remove_clip(studio, &cid);
+        } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::G)) {
+            if let Some(cid) = studio.video.films.selected_clip.clone()
+                && studio.video.films.info.ungroup_clip(&cid)
+            {
+                keep(studio);
+                studio.toast("Ungrouped clips", false);
+            }
+        } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::G)) {
+            let sel_clips = studio.video.films.selected_clips.clone();
+            let sel_tracks = studio.video.films.selected_tracks.clone();
+            if sel_clips.len() >= 2 && studio.video.films.info.group_clips(&sel_clips).is_some() {
+                keep(studio);
+                studio.toast(format!("Grouped {} clips", sel_clips.len()), false);
+            } else if sel_tracks.len() >= 2 && studio.video.films.info.group_tracks(&sel_tracks, None).is_some() {
+                keep(studio);
+                studio.toast(format!("Grouped {} tracks", sel_tracks.len()), false);
+            }
+        }
     }
 
     let header_r = Rect::from_min_size(area.min, vec2(area.width(), HEADER_H));
@@ -382,14 +403,36 @@ fn timeline(ui: &mut egui::Ui, studio: &mut Studio, r: Rect) {
     ui.scope_builder(
         egui::UiBuilder::new().max_rect(add_r.shrink2(vec2(6.0, 4.0))).layout(egui::Layout::left_to_right(egui::Align::Center)),
         |ui| {
-            let bw = ((add_r.width() - 18.0) / 2.0).max(60.0);
-            if ui.add_sized(vec2(bw, 22.0), egui::Button::new(RichText::new("+ Video").size(11.0))).clicked() {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let sel_n = studio.video.films.selected_tracks.len();
+            let gw = 60.0;
+            let bw = ((add_r.width() - gw - 20.0) / 2.0).max(56.0);
+            if ui.add_sized(vec2(bw, 22.0), egui::Button::new(RichText::new("+ Video").size(10.5))).clicked() {
                 studio.video.films.info.add_track(TrackKind::Video, None);
                 keep(studio);
             }
-            if ui.add_sized(vec2(bw, 22.0), egui::Button::new(RichText::new("+ Audio").size(11.0))).clicked() {
+            if ui.add_sized(vec2(bw, 22.0), egui::Button::new(RichText::new("+ Audio").size(10.5))).clicked() {
                 studio.video.films.info.add_track(TrackKind::Audio, None);
                 keep(studio);
+            }
+            let can_group = sel_n >= 2;
+            if ui
+                .add_enabled(
+                    can_group,
+                    egui::Button::new(RichText::new(format!("{} Group", icon::STACK)).size(10.5)).min_size(vec2(gw, 22.0)),
+                )
+                .on_hover_text(if can_group {
+                    "Group the selected tracks together"
+                } else {
+                    "Ctrl+click 2+ track headers (or right-click a track) to group tracks"
+                })
+                .clicked()
+            {
+                let ids = studio.video.films.selected_tracks.clone();
+                if studio.video.films.info.group_tracks(&ids, None).is_some() {
+                    keep(studio);
+                    studio.toast(format!("Grouped {} tracks", ids.len()), false);
+                }
             }
         },
     );
@@ -465,12 +508,19 @@ fn timeline(ui: &mut egui::Ui, studio: &mut Studio, r: Rect) {
                 let story_indices = studio.video.films.info.story_shot_indices();
                 let mut y = ruler_r.max.y;
                 let mut divided = false;
-                let mut clicked_clip: Option<String> = None;
-                let mut remove_id: Option<String> = None;
-                let mut unlink_id: Option<String> = None;
+                let mut clicked_clip: Option<(String, bool)> = None;
+                let mut remove_id: Option<(String, bool)> = None;
+                let mut do_group_clips = false;
+                let mut ungroup_id: Option<String> = None;
                 let mut cycle_join: Option<String> = None;
                 let mut append_mode: Option<ShotGenMode> = None;
                 let selected_id = studio.video.films.selected_clip.clone();
+                let selected_clips = studio.video.films.selected_clips.clone();
+                let selected_group_id = selected_id
+                    .as_deref()
+                    .and_then(|cid| studio.video.films.info.clips.iter().find(|c| c.id == cid))
+                    .and_then(|c| c.group_id.clone());
+                let multi_mod = ui.input(|i| i.modifiers.ctrl || i.modifiers.shift || i.modifiers.command);
 
                 for (ti, tr) in tracks.iter().enumerate() {
                     if tr.kind == TrackKind::Audio && !divided {
@@ -495,7 +545,7 @@ fn timeline(ui: &mut egui::Ui, studio: &mut Studio, r: Rect) {
                         .map(|(i, c)| (i, c.clone()))
                         .collect();
 
-                    let track_color = track_accent(tr, ti);
+                    let track_color = track_accent(tr, ti, &studio.video.films.info.track_groups);
                     let active_audio = tr.kind == TrackKind::Video || studio.video.films.info.audio_track_active(&tr.id);
                     let muted = (tr.kind == TrackKind::Video && !tr.visible) || !active_audio;
 
@@ -503,7 +553,8 @@ fn timeline(ui: &mut egui::Ui, studio: &mut Studio, r: Rect) {
                         let x0 = canvas_r.min.x + (c.start as f32) * px;
                         let cw = ((c.duration as f32) * px).max(34.0);
                         let cr = Rect::from_min_max(pos2(x0, lane_r.min.y + 4.0), pos2(x0 + cw, lane_r.max.y - 4.0));
-                        let sel = selected_id.as_deref() == Some(c.id.as_str());
+                        let sel = selected_id.as_deref() == Some(c.id.as_str()) || selected_clips.contains(&c.id);
+                        let partner_sel = !sel && selected_group_id.is_some() && c.group_id.as_deref() == selected_group_id.as_deref();
 
                         let fill = if c.is_planned() {
                             *CARD
@@ -514,13 +565,29 @@ fn timeline(ui: &mut egui::Ui, studio: &mut Studio, r: Rect) {
                         };
                         let stroke_col = if sel {
                             theme::EMBER
+                        } else if partner_sel {
+                            theme::faded(theme::EMBER, 0.72)
                         } else if c.is_planned() {
                             *EDGE
                         } else {
                             theme::faded(track_color, if muted { 0.35 } else { 0.78 })
                         };
                         ui.painter().rect_filled(cr, 7, fill);
-                        ui.painter().rect_stroke(cr, 7, Stroke::new(if sel { 1.8 } else { 1.1 }, stroke_col), StrokeKind::Inside);
+                        ui.painter().rect_stroke(
+                            cr,
+                            7,
+                            Stroke::new(
+                                if sel {
+                                    1.8
+                                } else if partner_sel {
+                                    1.4
+                                } else {
+                                    1.1
+                                },
+                                stroke_col,
+                            ),
+                            StrokeKind::Inside,
+                        );
 
                         // Non-overlapping interior body vs 7px trim handles so edge-trimming always works.
                         let edge = if cw > 28.0 { 7.0 } else { 0.0 };
@@ -535,18 +602,30 @@ fn timeline(ui: &mut egui::Ui, studio: &mut Studio, r: Rect) {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                         }
                         if br.clicked() || lr.drag_started() || rr.drag_started() || br.drag_started() {
-                            clicked_clip = Some(c.id.clone());
+                            clicked_clip = Some((c.id.clone(), multi_mod && br.clicked()));
                         }
                         br.context_menu(|ui| {
-                            if c.kind == ClipKind::Shot
-                                && c.audio_mode != ClipAudioMode::Unlinked
-                                && ui.button(format!("{}  Unlink sound to A1", icon::MUSIC_NOTE)).clicked()
+                            if selected_clips.len() >= 2
+                                && ui.button(format!("{}  Group {} selected clips (Ctrl+G)", icon::LINK, selected_clips.len())).clicked()
                             {
-                                unlink_id = Some(c.id.clone());
+                                do_group_clips = true;
                                 ui.close();
                             }
-                            if ui.button(format!("{}  Remove from timeline", icon::TRASH)).clicked() {
-                                remove_id = Some(c.id.clone());
+                            if c.group_id.is_some() && ui.button(format!("{}  Ungroup (Ctrl+Shift+G)", icon::LINK_BREAK)).clicked() {
+                                ungroup_id = Some(c.id.clone());
+                                ui.close();
+                            }
+                            if c.group_id.is_some() {
+                                if ui.button(format!("{}  Remove group from timeline", icon::TRASH)).clicked() {
+                                    remove_id = Some((c.id.clone(), true));
+                                    ui.close();
+                                }
+                                if ui.button(format!("{}  Remove only this clip", icon::TRASH)).clicked() {
+                                    remove_id = Some((c.id.clone(), false));
+                                    ui.close();
+                                }
+                            } else if ui.button(format!("{}  Remove from timeline", icon::TRASH)).clicked() {
+                                remove_id = Some((c.id.clone(), true));
                                 ui.close();
                             }
                         });
@@ -557,6 +636,17 @@ fn timeline(ui: &mut egui::Ui, studio: &mut Studio, r: Rect) {
                         // Audio waveform bars for audio/music clips
                         if tr.kind == TrackKind::Audio {
                             draw_audio_bars(ui.painter(), cr, &c.id, track_color, c.volume);
+                        }
+
+                        // Subtle link glyph on grouped clips
+                        if c.group_id.is_some() && cw > 38.0 {
+                            ui.painter().text(
+                                pos2(cr.max.x - 9.0, cr.min.y + 11.0),
+                                Align2::RIGHT_CENTER,
+                                icon::LINK,
+                                FontId::proportional(10.0),
+                                if sel || partner_sel { *ACCENT } else { *TEXT2 },
+                            );
                         }
 
                         // Clip labels
@@ -593,15 +683,7 @@ fn timeline(ui: &mut egui::Ui, studio: &mut Studio, r: Rect) {
                                 theme::medium(10.0),
                                 *ACCENT,
                             );
-                            let sub = if c.is_planned() {
-                                "Planned".to_string()
-                            } else if c.audio_mode == ClipAudioMode::Mute {
-                                "Muted".into()
-                            } else if c.audio_mode == ClipAudioMode::Unlinked {
-                                "Sound on A1".into()
-                            } else {
-                                format!("{:.1}s", c.duration)
-                            };
+                            let sub = if c.is_planned() { "Planned".to_string() } else { format!("{:.1}s", c.duration) };
                             ui.painter().text(
                                 pos2(cr.min.x + 7.0, cr.max.y - 10.0),
                                 Align2::LEFT_CENTER,
@@ -702,15 +784,36 @@ fn timeline(ui: &mut egui::Ui, studio: &mut Studio, r: Rect) {
                 ui.painter().vline(ph_x, canvas_r.y_range(), Stroke::new(2.0, theme::EMBER));
                 ui.painter().circle_filled(pos2(ph_x, ruler_r.min.y + 6.0), 5.0, theme::EMBER);
 
-                if let Some(cid) = remove_id {
-                    remove_clip(studio, &cid);
-                } else if let Some(cid) = unlink_id {
-                    if studio.video.films.info.unlink_audio(&cid).is_some() {
-                        keep(studio);
-                        studio.toast("Unlinked sound onto A1", false);
+                if let Some((cid, whole_group)) = remove_id {
+                    if whole_group {
+                        remove_clip(studio, &cid);
+                    } else {
+                        remove_single_clip(studio, &cid);
                     }
-                } else if let Some(cid) = clicked_clip {
-                    studio.video.films.selected_clip = Some(cid);
+                } else if do_group_clips {
+                    let ids = studio.video.films.selected_clips.clone();
+                    if studio.video.films.info.group_clips(&ids).is_some() {
+                        keep(studio);
+                        studio.toast(format!("Grouped {} clips", ids.len()), false);
+                    }
+                } else if let Some(cid) = ungroup_id {
+                    if studio.video.films.info.ungroup_clip(&cid) {
+                        keep(studio);
+                        studio.toast("Ungrouped clips", false);
+                    }
+                } else if let Some((cid, toggle)) = clicked_clip {
+                    if toggle {
+                        if let Some(pos) = studio.video.films.selected_clips.iter().position(|id| id == &cid) {
+                            if studio.video.films.selected_clips.len() > 1 {
+                                studio.video.films.selected_clips.remove(pos);
+                            }
+                        } else {
+                            studio.video.films.selected_clips.push(cid.clone());
+                        }
+                        studio.video.films.selected_clip = Some(cid);
+                    } else {
+                        select_single_clip(&mut studio.video.films, Some(cid));
+                    }
                     studio.video.films.tab = FilmTab::Shot;
                 }
                 if let Some(cid) = cycle_join
@@ -722,7 +825,7 @@ fn timeline(ui: &mut egui::Ui, studio: &mut Studio, r: Rect) {
                 }
                 if let Some(mode) = append_mode {
                     let id = studio.video.films.info.add_planned_shot(mode, None, "", 5.0);
-                    studio.video.films.selected_clip = Some(id);
+                    select_single_clip(&mut studio.video.films, Some(id));
                     studio.video.films.tab = FilmTab::Shot;
                     keep(studio);
                 }
@@ -741,9 +844,19 @@ fn draw_track_headers(ui: &mut egui::Ui, studio: &mut Studio, area: Rect, scroll
     let mut divided = false;
     let any_solo = studio.video.films.info.tracks.iter().any(|t| t.kind == TrackKind::Audio && t.solo);
     let track_count = studio.video.films.info.tracks.len();
+    let track_groups = studio.video.films.info.track_groups.clone();
+    let multi_mod = ui.input(|i| i.modifiers.ctrl || i.modifiers.shift || i.modifiers.command);
     let mut do_remove: Option<String> = None;
     let mut do_move: Option<(String, bool)> = None;
     let mut do_add_media: Option<String> = None;
+    let mut do_group_selected = false;
+    let mut do_new_group_for: Option<String> = None;
+    let mut do_add_to_group: Option<(String, String)> = None;
+    let mut do_remove_from_group: Option<String> = None;
+    let mut do_ungroup_tracks: Option<String> = None;
+    let mut do_group_mute: Option<(String, bool)> = None;
+    let mut do_group_lock: Option<(String, bool)> = None;
+    let mut clicked_track: Option<String> = None;
     let mut changed = false;
 
     let mut clip_ui = ui.new_child(egui::UiBuilder::new().max_rect(area));
@@ -765,13 +878,24 @@ fn draw_track_headers(ui: &mut egui::Ui, studio: &mut Studio, area: Rect, scroll
         }
 
         let muted = if tr.kind == TrackKind::Video { !tr.visible } else { tr.muted || (any_solo && !tr.solo) };
-        clip_ui.painter().rect_filled(row_r, 0, *PANEL);
-        clip_ui.painter().hline(row_r.x_range(), row_r.max.y, Stroke::new(1.0, *HAIR));
-        let stripe = Rect::from_min_max(pos2(row_r.min.x, row_r.min.y + 4.0), pos2(row_r.min.x + 3.0, row_r.max.y - 4.0));
-        clip_ui.painter().rect_filled(stripe, 2, track_accent(&tr, ti));
+        let tr_selected = studio.video.films.selected_tracks.contains(&tr.id);
+        let tr_group = tr.group_id.as_deref().and_then(|gid| track_groups.iter().find(|g| g.id == gid)).cloned();
+        let stripe_col = track_accent(&tr, ti, &track_groups);
 
-        // Right-click menu on the track header for rename, add media, reorder, remove.
+        clip_ui.painter().rect_filled(row_r, 0, if tr_selected { *PICKED } else { *PANEL });
+        clip_ui.painter().hline(row_r.x_range(), row_r.max.y, Stroke::new(1.0, *HAIR));
+        let stripe = Rect::from_min_max(
+            pos2(row_r.min.x, row_r.min.y + 4.0),
+            pos2(row_r.min.x + if tr_group.is_some() { 4.5 } else { 3.0 }, row_r.max.y - 4.0),
+        );
+        clip_ui.painter().rect_filled(stripe, 2, stripe_col);
+
+        // Click selects track (Ctrl/Shift multi-selects for track grouping); right-click opens full track/group menu.
         let row_resp = clip_ui.interact(row_r, clip_ui.id().with(("track-hdr", &tr.id)), Sense::click());
+        if row_resp.clicked() {
+            clicked_track = Some(tr.id.clone());
+        }
+        let sel_count = studio.video.films.selected_tracks.len();
         row_resp.context_menu(|ui| {
             if ui.button(format!("{}  Add media to {}…", icon::PLUS, tr.code)).clicked() {
                 do_add_media = Some(tr.id.clone());
@@ -788,6 +912,56 @@ fn draw_track_headers(ui: &mut egui::Ui, studio: &mut Studio, area: Rect, scroll
             if ui.button(format!("{}  Move down", icon::CARET_DOWN)).clicked() {
                 do_move = Some((tr.id.clone(), false));
                 ui.close();
+            }
+            ui.separator();
+            if sel_count >= 2 && ui.button(format!("{}  Group {sel_count} selected tracks", icon::STACK)).clicked() {
+                do_group_selected = true;
+                ui.close();
+            }
+            if ui.button(format!("{}  New track group", icon::STACK)).clicked() {
+                do_new_group_for = Some(tr.id.clone());
+                ui.close();
+            }
+            if !track_groups.is_empty() {
+                ui.menu_button(format!("{}  Add to track group", icon::LINK), |ui| {
+                    for g in &track_groups {
+                        let already = tr.group_id.as_deref() == Some(g.id.as_str());
+                        if ui.selectable_label(already, &g.name).clicked() && !already {
+                            do_add_to_group = Some((tr.id.clone(), g.id.clone()));
+                            ui.close();
+                        }
+                    }
+                });
+            }
+            if let Some(g) = &tr_group {
+                if ui.button(format!("{}  Rename group \"{}\"…", icon::PENCIL_SIMPLE, truncate(&g.name, 16))).clicked() {
+                    studio.video.films.renaming_group = Some((g.id.clone(), g.name.clone()));
+                    ui.close();
+                }
+                if ui.button(format!("{}  Mute / hide group", icon::SPEAKER_SLASH)).clicked() {
+                    do_group_mute = Some((g.id.clone(), true));
+                    ui.close();
+                }
+                if ui.button(format!("{}  Unmute / show group", icon::SPEAKER_HIGH)).clicked() {
+                    do_group_mute = Some((g.id.clone(), false));
+                    ui.close();
+                }
+                if ui.button(format!("{}  Lock group", icon::LOCK_SIMPLE)).clicked() {
+                    do_group_lock = Some((g.id.clone(), true));
+                    ui.close();
+                }
+                if ui.button(format!("{}  Unlock group", icon::LOCK_SIMPLE_OPEN)).clicked() {
+                    do_group_lock = Some((g.id.clone(), false));
+                    ui.close();
+                }
+                if ui.button(format!("{}  Remove track from group", icon::LINK_BREAK)).clicked() {
+                    do_remove_from_group = Some(tr.id.clone());
+                    ui.close();
+                }
+                if ui.button(format!("{}  Ungroup \"{}\"", icon::LINK_BREAK, truncate(&g.name, 16))).clicked() {
+                    do_ungroup_tracks = Some(g.id.clone());
+                    ui.close();
+                }
             }
             if !tr.story {
                 ui.separator();
@@ -834,9 +1008,14 @@ fn draw_track_headers(ui: &mut egui::Ui, studio: &mut Studio, area: Rect, scroll
                             )
                             .sense(Sense::click()),
                         )
-                        .on_hover_text(format!("{}\nDouble-click to rename · right-click for track options", tr.name));
+                        .on_hover_text(format!(
+                            "{}\nDouble-click to rename · Ctrl+click to multi-select · right-click for track/group options",
+                            tr.name
+                        ));
                     if name_r.double_clicked() {
                         studio.video.films.renaming_track = Some((tr.id.clone(), tr.name.clone()));
+                    } else if name_r.clicked() {
+                        clicked_track = Some(tr.id.clone());
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
@@ -853,7 +1032,22 @@ fn draw_track_headers(ui: &mut egui::Ui, studio: &mut Studio, area: Rect, scroll
                 }
             });
             if tr.story {
-                ui.label(RichText::new("Chained AI shots").size(9.5).color(*TEXT3));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Chained AI shots").size(9.5).color(*TEXT3));
+                    if let Some(g) = &tr_group {
+                        draw_track_group_pill(
+                            ui,
+                            studio,
+                            g,
+                            stripe_col,
+                            &tr.id,
+                            &mut do_group_mute,
+                            &mut do_group_lock,
+                            &mut do_remove_from_group,
+                            &mut do_ungroup_tracks,
+                        );
+                    }
+                });
             }
             ui.horizontal(|ui| {
                 let tmut = &mut studio.video.films.info.tracks[ti];
@@ -868,7 +1062,23 @@ fn draw_track_headers(ui: &mut egui::Ui, studio: &mut Studio, area: Rect, scroll
                         tmut.locked = !tmut.locked;
                         changed = true;
                     }
-                    ui.label(RichText::new(if tmut.visible { "Visible" } else { "Hidden" }).size(10.0).color(*TEXT3));
+                    if !tr.story
+                        && let Some(g) = &tr_group
+                    {
+                        draw_track_group_pill(
+                            ui,
+                            studio,
+                            g,
+                            stripe_col,
+                            &tr.id,
+                            &mut do_group_mute,
+                            &mut do_group_lock,
+                            &mut do_remove_from_group,
+                            &mut do_ungroup_tracks,
+                        );
+                    } else {
+                        ui.label(RichText::new(if tmut.visible { "Visible" } else { "Hidden" }).size(10.0).color(*TEXT3));
+                    }
                 } else {
                     if mini_btn(ui, "M", tmut.muted, *BAD).on_hover_text("Mute track").clicked() {
                         tmut.muted = !tmut.muted;
@@ -883,7 +1093,21 @@ fn draw_track_headers(ui: &mut egui::Ui, studio: &mut Studio, area: Rect, scroll
                         tmut.locked = !tmut.locked;
                         changed = true;
                     }
-                    let sw = (ui.available_width() - 34.0).max(40.0);
+                    if let Some(g) = &tr_group {
+                        draw_track_group_pill(
+                            ui,
+                            studio,
+                            g,
+                            stripe_col,
+                            &tr.id,
+                            &mut do_group_mute,
+                            &mut do_group_lock,
+                            &mut do_remove_from_group,
+                            &mut do_ungroup_tracks,
+                        );
+                    }
+                    let tmut = &mut studio.video.films.info.tracks[ti];
+                    let sw = (ui.available_width() - 34.0).max(32.0);
                     if theme::slider(ui, &mut tmut.volume, 0.0..=1.25, sw).drag_stopped() {
                         changed = true;
                     }
@@ -902,9 +1126,128 @@ fn draw_track_headers(ui: &mut egui::Ui, studio: &mut Studio, area: Rect, scroll
         }
     } else if let Some(tid) = do_add_media {
         studio.video.films.picking = Some(FilmPick::TrackClip(tid));
+    } else if do_group_selected {
+        let ids = studio.video.films.selected_tracks.clone();
+        if studio.video.films.info.group_tracks(&ids, None).is_some() {
+            keep(studio);
+            studio.toast(format!("Grouped {} tracks", ids.len()), false);
+        }
+    } else if let Some(tid) = do_new_group_for {
+        let ids = if studio.video.films.selected_tracks.len() >= 2 && studio.video.films.selected_tracks.contains(&tid) {
+            studio.video.films.selected_tracks.clone()
+        } else {
+            vec![tid]
+        };
+        if studio.video.films.info.group_tracks(&ids, None).is_some() {
+            keep(studio);
+            studio.toast("Created track group", false);
+        }
+    } else if let Some((tid, gid)) = do_add_to_group {
+        if studio.video.films.info.add_track_to_group(&tid, &gid) {
+            keep(studio);
+        }
+    } else if let Some(tid) = do_remove_from_group {
+        if studio.video.films.info.remove_track_from_group(&tid) {
+            keep(studio);
+        }
+    } else if let Some(gid) = do_ungroup_tracks {
+        if studio.video.films.info.ungroup_tracks(&gid) {
+            keep(studio);
+            studio.toast("Ungrouped tracks", false);
+        }
+    } else if let Some((gid, m)) = do_group_mute {
+        studio.video.films.info.set_track_group_muted(&gid, m);
+        keep(studio);
+    } else if let Some((gid, l)) = do_group_lock {
+        studio.video.films.info.set_track_group_locked(&gid, l);
+        keep(studio);
+    } else if let Some(tid) = clicked_track {
+        if multi_mod {
+            if let Some(pos) = studio.video.films.selected_tracks.iter().position(|id| id == &tid) {
+                studio.video.films.selected_tracks.remove(pos);
+            } else {
+                studio.video.films.selected_tracks.push(tid);
+            }
+        } else if studio.video.films.selected_tracks.len() == 1 && studio.video.films.selected_tracks[0] == tid {
+            studio.video.films.selected_tracks.clear();
+        } else {
+            studio.video.films.selected_tracks = vec![tid];
+        }
     } else if changed {
         keep(studio);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_track_group_pill(
+    ui: &mut egui::Ui,
+    studio: &mut Studio,
+    g: &artlab_core::films::TrackGroup,
+    col: Color32,
+    track_id: &str,
+    do_group_mute: &mut Option<(String, bool)>,
+    do_group_lock: &mut Option<(String, bool)>,
+    do_remove_from_group: &mut Option<String>,
+    do_ungroup_tracks: &mut Option<String>,
+) {
+    let editing = studio.video.films.renaming_group.as_ref().is_some_and(|(id, _)| id == &g.id);
+    if editing {
+        if let Some((_, draft)) = studio.video.films.renaming_group.as_mut() {
+            let r = ui.add(egui::TextEdit::singleline(draft).desired_width(68.0).font(FontId::proportional(9.5)));
+            if !r.has_focus() && !r.lost_focus() {
+                r.request_focus();
+            }
+            let (enter, esc) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+            if esc {
+                studio.video.films.renaming_group = None;
+            } else if (enter || r.lost_focus())
+                && let Some((gid, text)) = studio.video.films.renaming_group.take()
+                && studio.video.films.info.rename_track_group(&gid, &text)
+            {
+                keep(studio);
+            }
+        }
+        return;
+    }
+    let btn = egui::Button::new(RichText::new(truncate(&g.name, 9)).size(9.5).color(col))
+        .fill(theme::faded(col, 0.18))
+        .stroke(Stroke::new(0.8, theme::faded(col, 0.55)))
+        .corner_radius(4);
+    let resp = ui.add(btn).on_hover_text(format!("Track group \"{}\"\nClick for group actions", g.name));
+    egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        ui.set_min_width(170.0);
+        ui.label(theme::bold(&g.name, 11.5));
+        ui.separator();
+        if ui.button(format!("{}  Mute / hide group", icon::SPEAKER_SLASH)).clicked() {
+            *do_group_mute = Some((g.id.clone(), true));
+            ui.close();
+        }
+        if ui.button(format!("{}  Unmute / show group", icon::SPEAKER_HIGH)).clicked() {
+            *do_group_mute = Some((g.id.clone(), false));
+            ui.close();
+        }
+        if ui.button(format!("{}  Lock group", icon::LOCK_SIMPLE)).clicked() {
+            *do_group_lock = Some((g.id.clone(), true));
+            ui.close();
+        }
+        if ui.button(format!("{}  Unlock group", icon::LOCK_SIMPLE_OPEN)).clicked() {
+            *do_group_lock = Some((g.id.clone(), false));
+            ui.close();
+        }
+        ui.separator();
+        if ui.button(format!("{}  Rename group…", icon::PENCIL_SIMPLE)).clicked() {
+            studio.video.films.renaming_group = Some((g.id.clone(), g.name.clone()));
+            ui.close();
+        }
+        if ui.button(format!("{}  Remove track from group", icon::LINK_BREAK)).clicked() {
+            *do_remove_from_group = Some(track_id.to_string());
+            ui.close();
+        }
+        if ui.button(format!("{}  Ungroup all", icon::TRASH)).clicked() {
+            *do_ungroup_tracks = Some(g.id.clone());
+            ui.close();
+        }
+    });
 }
 
 fn tiny_icon_btn(ui: &mut egui::Ui, glyph: &str, hint: &str) -> egui::Response {
@@ -929,19 +1272,19 @@ fn timeline_toolbar(ui: &mut egui::Ui, studio: &mut Studio, r: Rect) {
             {
                 let mode = if has_shots { ShotGenMode::Continue } else { ShotGenMode::Text };
                 let id = studio.video.films.info.add_planned_shot(mode, None, "", 5.0);
-                studio.video.films.selected_clip = Some(id);
+                select_single_clip(&mut studio.video.films, Some(id));
                 studio.video.films.tab = FilmTab::Shot;
                 keep(studio);
             }
             if ui.small_button("+ Next (last frame)").clicked() {
                 let id = studio.video.films.info.add_planned_shot(ShotGenMode::Frames, None, "", 5.0);
-                studio.video.films.selected_clip = Some(id);
+                select_single_clip(&mut studio.video.films, Some(id));
                 studio.video.films.tab = FilmTab::Shot;
                 keep(studio);
             }
             if ui.small_button("+ Shot with @cast").clicked() {
                 let id = studio.video.films.info.add_planned_shot(ShotGenMode::References, None, "", 5.0);
-                studio.video.films.selected_clip = Some(id);
+                select_single_clip(&mut studio.video.films, Some(id));
                 studio.video.films.tab = FilmTab::Shot;
                 keep(studio);
             }
@@ -969,29 +1312,40 @@ fn timeline_toolbar(ui: &mut egui::Ui, studio: &mut Studio, r: Rect) {
                     subtitle_text: String::new(),
                     ..Default::default()
                 });
-                studio.video.films.selected_clip = Some(id);
+                select_single_clip(&mut studio.video.films, Some(id));
                 studio.video.films.tab = FilmTab::Shot;
                 keep(studio);
             }
 
             let sel_id = studio.video.films.selected_clip.clone();
-            let can_unlink = sel_id.as_deref().is_some_and(|cid| {
-                studio
-                    .video
-                    .films
-                    .info
-                    .clips
-                    .iter()
-                    .any(|c| c.id == cid && c.kind == ClipKind::Shot && c.audio_mode != ClipAudioMode::Unlinked)
-            });
-            if ui.add_enabled(can_unlink, egui::Button::new(RichText::new("Unlink sound").size(11.5))).clicked()
-                && let Some(cid) = &sel_id
-                && studio.video.films.info.unlink_audio(cid).is_some()
+            let sel_clips = studio.video.films.selected_clips.clone();
+            let can_group = sel_clips.len() >= 2;
+            let can_ungroup =
+                sel_id.as_deref().is_some_and(|cid| studio.video.films.info.clips.iter().any(|c| c.id == cid && c.group_id.is_some()));
+            if ui
+                .add_enabled(can_group, egui::Button::new(RichText::new(format!("{} Group", icon::LINK)).size(11.0)))
+                .on_hover_text(if can_group {
+                    "Group selected clips so they move and trim together (Ctrl+G)"
+                } else {
+                    "Shift/Ctrl+click 2+ clips across tracks to group them"
+                })
+                .clicked()
+                && studio.video.films.info.group_clips(&sel_clips).is_some()
             {
                 keep(studio);
-                studio.toast("Unlinked sound onto A1", false);
+                studio.toast(format!("Grouped {} clips", sel_clips.len()), false);
             }
-            if theme::icon_button(ui, icon::TRASH, false, "Remove selected clip from timeline").clicked()
+            if ui
+                .add_enabled(can_ungroup, egui::Button::new(RichText::new(format!("{} Ungroup", icon::LINK_BREAK)).size(11.0)))
+                .on_hover_text("Ungroup the selected clip (Ctrl+Shift+G) so video and audio can move independently")
+                .clicked()
+                && let Some(cid) = &sel_id
+                && studio.video.films.info.ungroup_clip(cid)
+            {
+                keep(studio);
+                studio.toast("Ungrouped clips", false);
+            }
+            if theme::icon_button(ui, icon::TRASH, false, "Remove selected clip (and its group) from timeline").clicked()
                 && let Some(cid) = &sel_id
             {
                 remove_clip(studio, cid);
@@ -1026,17 +1380,20 @@ fn handle_clip_drag(
         if resp.drag_started()
             && let Some(p) = resp.interact_pointer_pos()
         {
-            fs.drag = Some((clip_id.to_string(), kind, p.x, orig_start, orig_dur));
+            let members = fs.info.group_members(clip_id);
+            let group_orig =
+                fs.info.clips.iter().filter(|c| members.contains(&c.id)).map(|c| (c.id.clone(), c.start, c.duration, c.trim_in)).collect();
+            fs.drag = Some(ClipDrag { clip_id: clip_id.to_string(), kind, start_x: p.x, orig_start, orig_dur, group_orig });
         }
     };
     start_drag(lr, DragKind::TrimLeft, &mut studio.video.films);
     start_drag(rr, DragKind::TrimRight, &mut studio.video.films);
     start_drag(br, DragKind::Move, &mut studio.video.films);
 
-    if let Some((did, kind, x0, s0, d0)) = studio.video.films.drag.clone()
-        && did == clip_id
+    if let Some(drag) = studio.video.films.drag.clone()
+        && drag.clip_id == clip_id
     {
-        let active_resp = match kind {
+        let active_resp = match drag.kind {
             DragKind::TrimLeft => lr,
             DragKind::TrimRight => rr,
             DragKind::Move => br,
@@ -1044,24 +1401,48 @@ fn handle_clip_drag(
         if active_resp.dragged()
             && let Some(p) = active_resp.interact_pointer_pos()
         {
-            let dt = ((p.x - x0) / px) as f64;
-            if let Some(c) = studio.video.films.info.clips.iter_mut().find(|c| c.id == clip_id) {
-                match kind {
-                    DragKind::Move => {
-                        c.start = ((s0 + dt).max(0.0) * 10.0).round() / 10.0;
-                        // Allow vertical drag onto another unlocked track of the same kind.
-                        if let Some((target_id, _, _, _, _)) =
-                            lane_bounds.iter().find(|(_, k, locked, y0, y1)| *k == track_kind && !*locked && p.y >= *y0 && p.y <= *y1)
-                        {
-                            c.track_id = target_id.clone();
+            let dt = ((p.x - drag.start_x) / px) as f64;
+            match drag.kind {
+                DragKind::Move => {
+                    // Keep the earliest member of the group >= 0.0 so relative offsets never drift.
+                    let min_start = drag.group_orig.iter().map(|(_, s, _, _)| *s).fold(f64::INFINITY, f64::min);
+                    let clamped_dt = if min_start.is_finite() { dt.max(-min_start) } else { dt };
+                    for (mid, ms, _, _) in &drag.group_orig {
+                        if let Some(c) = studio.video.films.info.clips.iter_mut().find(|c| &c.id == mid) {
+                            c.start = ((ms + clamped_dt).max(0.0) * 10.0).round() / 10.0;
                         }
                     }
-                    DragKind::TrimRight => c.duration = ((d0 + dt).max(0.6) * 10.0).round() / 10.0,
-                    DragKind::TrimLeft => {
-                        let end = s0 + d0;
-                        let ns = (s0 + dt).clamp(0.0, end - 0.6);
-                        c.start = (ns * 10.0).round() / 10.0;
-                        c.duration = ((end - c.start) * 10.0).round() / 10.0;
+                    // Allow vertical drag of the dragged clip onto another unlocked track of the same kind.
+                    if let Some((target_id, _, _, _, _)) =
+                        lane_bounds.iter().find(|(_, k, locked, y0, y1)| *k == track_kind && !*locked && p.y >= *y0 && p.y <= *y1)
+                        && let Some(c) = studio.video.films.info.clips.iter_mut().find(|c| c.id == clip_id)
+                    {
+                        c.track_id = target_id.clone();
+                    }
+                }
+                DragKind::TrimRight => {
+                    let orig_end = drag.orig_start + drag.orig_dur;
+                    for (mid, ms, md, _) in &drag.group_orig {
+                        if (mid == clip_id || ((ms + md) - orig_end).abs() < 0.08)
+                            && let Some(c) = studio.video.films.info.clips.iter_mut().find(|c| &c.id == mid)
+                        {
+                            c.duration = ((md + dt).max(0.6) * 10.0).round() / 10.0;
+                        }
+                    }
+                }
+                DragKind::TrimLeft => {
+                    for (mid, ms, md, mt) in &drag.group_orig {
+                        if mid == clip_id || (ms - drag.orig_start).abs() < 0.08 {
+                            let end = ms + md;
+                            let ns = (ms + dt).clamp(0.0, end - 0.6);
+                            let rounded_s = (ns * 10.0).round() / 10.0;
+                            let delta = rounded_s - ms;
+                            if let Some(c) = studio.video.films.info.clips.iter_mut().find(|c| &c.id == mid) {
+                                c.start = rounded_s;
+                                c.duration = ((end - rounded_s) * 10.0).round() / 10.0;
+                                c.trim_in = ((mt + delta).max(0.0) * 10.0).round() / 10.0;
+                            }
+                        }
                     }
                 }
             }
@@ -1072,7 +1453,12 @@ fn handle_clip_drag(
     }
 }
 
-fn track_accent(tr: &artlab_core::films::FilmTrack, idx: usize) -> Color32 {
+fn track_accent(tr: &artlab_core::films::FilmTrack, idx: usize, groups: &[artlab_core::films::TrackGroup]) -> Color32 {
+    if let Some(gid) = &tr.group_id
+        && let Some(g) = groups.iter().find(|g| &g.id == gid)
+    {
+        return theme::THINGS[g.color_idx % theme::THINGS.len()];
+    }
     if tr.story {
         theme::EMBER
     } else if tr.kind == TrackKind::Video {

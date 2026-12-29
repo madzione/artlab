@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
-use artlab_core::films::{ClipAudioMode, ClipKind, FilmClip, FilmRefKind, FrameSource, ShotGenMode, TrackKind, Transition, join_look};
+use artlab_core::films::{ClipKind, FilmClip, FilmRefKind, FrameSource, ShotGenMode, TrackKind, Transition, join_look};
 use artlab_core::plan::Step;
 use artlab_core::provenance::{FileRef, Record};
 use artlab_core::{Asset, Library, StepState};
@@ -271,7 +271,8 @@ fn render_title_png(size: (u32, u32), out: &Path) -> Result<()> {
 pub async fn render(lib: &Library, film_id: &str, spec: &RenderFilm, on: On<'_>, cancel: &CancellationToken) -> Result<PathBuf> {
     let started = std::time::Instant::now();
     let film = lib.load(film_id)?;
-    let info = film.film.clone().context("Asset is not a film.")?;
+    let mut info = film.film.clone().context("Asset is not a film.")?;
+    info.migrate_legacy_audio();
     let total_dur = info.duration();
     if total_dur <= 0.05 {
         bail!("The film has no clips yet.");
@@ -320,27 +321,7 @@ pub async fn render(lib: &Library, film_id: &str, spec: &RenderFilm, on: On<'_>,
                         opacity: clip.opacity,
                         z_order: z,
                     });
-                    source_files.push(path.clone());
-
-                    // Include embedded shot audio when kept and present.
-                    if !is_image && clip.audio_mode == ClipAudioMode::Keep && clip.volume > 0.005 {
-                        let p_clone = path.clone();
-                        let has_sound =
-                            tokio::task::spawn_blocking(move || ffmpeg::probe(&p_clone).ok().is_some_and(|p| p.has_sound)).await?;
-                        if has_sound {
-                            audios.push(AudioSegment {
-                                path,
-                                start: clip.start,
-                                duration: clip.duration,
-                                trim_in: clip.trim_in,
-                                volume: clip.volume,
-                                fade_in: clip.fade_in,
-                                fade_out: clip.fade_out,
-                                pan: clip.pan,
-                                looped: false,
-                            });
-                        }
-                    }
+                    source_files.push(path);
                 }
                 ClipKind::Title => {
                     let png = work_dir.join(format!("title-{}.png", clip.id));
@@ -567,6 +548,7 @@ mod tests {
         let mut info = FilmInfo::default();
         let s1 = info.add_planned_shot(ShotGenMode::Text, Some("Shot 1"), "Test", 2.0);
         info.clips.iter_mut().find(|c| c.id == s1).unwrap().file = Some(clip_a);
+        info.ensure_clip_audio(&s1);
         let film = lib.create_film("Short Test", info).unwrap();
 
         let export = dir.path().join("exported.mp4");

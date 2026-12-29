@@ -2,14 +2,15 @@
 //! `@references` and Continue generation modes, spoken lines, takes, and audio/join controls) and
 //! `Film look & cast` (shared look, pinned `@references`, working size, and batch generation).
 
-use artlab_core::films::{ClipAudioMode, ClipKind, FilmRefKind, FrameSource, ShotGenMode, TrackKind, Transition};
+use artlab_core::films::{ClipKind, FilmRefKind, FrameSource, ShotGenMode, TrackKind, Transition};
 use artlab_core::plan::Step;
 use artlab_pipeline::video::SPOKEN;
 use bevy_egui::egui;
 use egui::{Align2, FontId, Id, Margin, RichText, Sense, Stroke, StrokeKind, vec2};
 
 use super::{
-    FilmPick, FilmTab, all, clock, create_new, generate_all_planned, generate_shot, keep, open, open_render, remove_clip, show_film, vol_db,
+    FilmPick, FilmTab, all, clock, create_new, generate_all_planned, generate_shot, keep, open, open_render, remove_clip,
+    select_single_clip, show_film, vol_db,
 };
 use crate::state::{FilePurpose, Studio};
 use crate::theme::{self, ACCENT, CARD, LINE, OK, PICKED, SIDE, TEXT, TEXT2, TEXT3, icon};
@@ -181,7 +182,7 @@ fn film_tab(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Context) {
             if ui.small_button(format!("{} Shot", icon::PLUS)).on_hover_text("Add a new shot to the timeline").clicked() {
                 let mode = if shots.is_empty() { ShotGenMode::Text } else { ShotGenMode::Frames };
                 let id = studio.video.films.info.add_planned_shot(mode, None, "", 5.0);
-                studio.video.films.selected_clip = Some(id);
+                select_single_clip(&mut studio.video.films, Some(id));
                 studio.video.films.tab = FilmTab::Shot;
                 keep(studio);
             }
@@ -236,7 +237,7 @@ fn film_tab(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Context) {
     } else if let Some(cid) = gen_shot {
         generate_shot(studio, &cid);
     } else if let Some(cid) = select_shot {
-        studio.video.films.selected_clip = Some(cid);
+        select_single_clip(&mut studio.video.films, Some(cid));
         studio.video.films.tab = FilmTab::Shot;
     }
 }
@@ -258,6 +259,8 @@ fn shot_tab(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Context) {
     if track.as_ref().is_some_and(|t| t.kind == TrackKind::Audio) {
         let tr = track.unwrap();
         let mut del = false;
+        let mut do_ungroup = false;
+        let is_grouped = studio.video.films.info.clips[clip_idx].group_id.is_some();
         let c = &mut studio.video.films.info.clips[clip_idx];
         theme::card().show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -269,12 +272,31 @@ fn shot_tab(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Context) {
                     ui.label(RichText::new(&tr.code).font(theme::semibold(11.0)).color(*ACCENT));
                 });
             });
-            ui.label(theme::weak(format!("{} – {} ({:.1} s)", clock(c.start), clock(c.end()), c.duration)));
+            ui.horizontal(|ui| {
+                ui.label(theme::weak(format!("{} – {} ({:.1} s)", clock(c.start), clock(c.end()), c.duration)));
+                if is_grouped {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button(format!("{} Ungroup", icon::LINK_BREAK))
+                            .on_hover_text("Ungroup to slide or edit this audio line independently (for J/L-cuts)")
+                            .clicked()
+                        {
+                            do_ungroup = true;
+                        }
+                    });
+                }
+            });
         });
         if del {
             remove_clip(studio, &clip_id);
             return;
         }
+        if do_ungroup {
+            studio.video.films.info.ungroup_clip(&clip_id);
+            keep(studio);
+            studio.toast("Ungrouped clip — audio can now slide independently", false);
+        }
+        let c = &mut studio.video.films.info.clips[clip_idx];
         theme::section(ui, "Audio controls");
         let mut vol = c.volume;
         if theme::slider_row(ui, "Clip level", &vol_db(vol), &mut vol, 0.0..=1.5).changed() {
@@ -390,7 +412,13 @@ fn shot_tab(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Context) {
                 let on = cur_idx == Some(i);
                 let label = if on { format!("v{num} {}", icon::STAR) } else { format!("v{num}") };
                 if theme::chip(ui, &label, on).clicked() {
+                    let asset_id_match = studio.video.films.info.clips[clip_idx].asset.clone();
                     studio.video.films.info.clips[clip_idx].version = Some(i);
+                    if let Some(a_clip) = studio.video.films.info.clip_audio_partner_mut(&clip_id)
+                        && a_clip.asset == asset_id_match
+                    {
+                        a_clip.version = Some(i);
+                    }
                     keep(studio);
                 }
             }
@@ -587,21 +615,42 @@ fn shot_tab(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Context) {
         let new_dur = (secs as f64 * 10.0).round() / 10.0;
         let old_end = studio.video.films.info.clips[clip_idx].end();
         studio.video.films.info.clips[clip_idx].duration = new_dur;
+        if let Some(a_clip) = studio.video.films.info.clip_audio_partner_mut(&clip_id)
+            && (a_clip.end() - old_end).abs() < 0.08
+        {
+            a_clip.duration = new_dur;
+        }
         let delta = studio.video.films.info.clips[clip_idx].end() - old_end;
-        // Shift following V1 shots so the story chain stays contiguous.
+        // Shift following V1 shots (and any clips grouped with them) so the story chain stays contiguous.
+        let mut shifted_groups = std::collections::HashSet::new();
         for &si in &story {
             if si != clip_idx && studio.video.films.info.clips[si].start >= old_end - 0.05 {
+                if let Some(g) = studio.video.films.info.clips[si].group_id.clone() {
+                    shifted_groups.insert(g);
+                }
                 let s = &mut studio.video.films.info.clips[si];
                 s.start = ((s.start + delta).max(0.0) * 10.0).round() / 10.0;
+            }
+        }
+        if !shifted_groups.is_empty() {
+            for (ci, c) in studio.video.films.info.clips.iter_mut().enumerate() {
+                if !story.contains(&ci) && c.group_id.as_deref().is_some_and(|g| shifted_groups.contains(g)) {
+                    c.start = ((c.start + delta).max(0.0) * 10.0).round() / 10.0;
+                }
             }
         }
     }
     theme::segmented(ui, &mut studio.video.films.info.clips[clip_idx].fast, &[(true, "Fast", "6 steps"), (false, "Full", "30 steps")]);
 
-    // Collapsible Join transition & Clip audio controls
+    // Collapsible Join transition & grouped clip audio controls
     if theme::fold(ui, ("film-shot-mix", &clip_id), "Join transition & clip audio", studio.video.films.mix_open) {
         studio.video.films.mix_open = true;
-        let mut do_unlink = false;
+        let mut select_audio: Option<String> = None;
+        let mut do_ungroup = false;
+        let paired_audio = studio.video.films.info.clip_audio_partner(&clip_id).map(|a| {
+            let tcode = studio.video.films.info.tracks.iter().find(|t| t.id == a.track_id).map_or_else(|| "A1".into(), |t| t.code.clone());
+            (a.id.clone(), tcode, a.volume)
+        });
         theme::card().show(ui, |ui| {
             let c = &mut studio.video.films.info.clips[clip_idx];
             ui.label(theme::weak("Join from previous shot"));
@@ -616,27 +665,38 @@ fn shot_tab(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Context) {
                     c.trans_dur = (td as f64 * 10.0).round() / 10.0;
                 }
             }
-            ui.label(theme::weak("Shot's own audio"));
-            let prev_am = c.audio_mode;
-            theme::segmented(
-                ui,
-                &mut c.audio_mode,
-                &[(ClipAudioMode::Keep, "Keep", ""), (ClipAudioMode::Mute, "Mute", ""), (ClipAudioMode::Unlinked, "Unlink to A1", "")],
-            );
-            if c.audio_mode == ClipAudioMode::Unlinked && prev_am != ClipAudioMode::Unlinked {
-                c.audio_mode = prev_am;
-                do_unlink = true;
-            }
-            if c.audio_mode == ClipAudioMode::Keep {
-                let mut vol = c.volume;
-                if theme::slider_row(ui, "Clip audio gain", &vol_db(vol), &mut vol, 0.0..=1.5).changed() {
-                    c.volume = vol;
+            ui.add_space(4.0);
+            if let Some((aid, tcode, mut vol)) = paired_audio {
+                ui.horizontal(|ui| {
+                    ui.label(theme::weak(format!("{}  Grouped clip audio on {tcode}", icon::LINK)));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Ungroup").on_hover_text("Separate clip audio so it can slide independently").clicked() {
+                            do_ungroup = true;
+                        }
+                        if ui.small_button("Edit audio").on_hover_text("Inspect fades, pan and ducking on the audio clip").clicked() {
+                            select_audio = Some(aid.clone());
+                        }
+                    });
+                });
+                if theme::slider_row(ui, "Clip audio gain", &vol_db(vol), &mut vol, 0.0..=1.5).changed()
+                    && let Some(a) = studio.video.films.info.clips.iter_mut().find(|c| c.id == aid)
+                {
+                    a.volume = vol;
                 }
+            } else {
+                ui.label(theme::weak(if is_planned {
+                    "Clip audio will be placed on an audio track and grouped automatically when generated."
+                } else {
+                    "No grouped clip audio (silent or ungrouped)."
+                }));
             }
         });
-        if do_unlink && studio.video.films.info.unlink_audio(&clip_id).is_some() {
+        if do_ungroup {
+            studio.video.films.info.ungroup_clip(&clip_id);
             keep(studio);
-            studio.toast("Unlinked shot audio onto A1 — slide independently for J/L-cuts", false);
+            studio.toast("Ungrouped clip — video and audio can now move independently", false);
+        } else if let Some(aid) = select_audio {
+            select_single_clip(&mut studio.video.films, Some(aid));
         }
     } else {
         studio.video.films.mix_open = false;

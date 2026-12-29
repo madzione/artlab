@@ -227,12 +227,19 @@ pub fn run(runner: &Runner, rx: &mpsc::Receiver<Event>, cmd: FilmCmd, hidden: bo
             }
             println!("  tracks ({}):", info.tracks.len());
             for t in &info.tracks {
-                println!("    {} ({})  {}  vol={:.2}", t.code, t.id, t.name, t.volume);
+                let grp = t
+                    .group_id
+                    .as_deref()
+                    .and_then(|gid| info.track_groups.iter().find(|g| g.id == gid))
+                    .map(|g| format!("  group={}", g.name))
+                    .unwrap_or_default();
+                println!("    {} ({})  {}  vol={:.2}{grp}", t.code, t.id, t.name, t.volume);
             }
             println!("  clips ({}):", info.clips.len());
             for c in &info.clips {
+                let grp = c.group_id.as_deref().map(|g| format!("  grp={g}")).unwrap_or_default();
                 println!(
-                    "    {}  [{}]  {:.1}s..{:.1}s  {}  ({})",
+                    "    {}  [{}]  {:.1}s..{:.1}s  {}  ({}){grp}",
                     c.id,
                     c.track_id,
                     c.start,
@@ -337,25 +344,35 @@ pub fn run(runner: &Runner, rx: &mpsc::Receiver<Event>, cmd: FilmCmd, hidden: bo
             };
             let cname = name.unwrap_or_else(|| file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Clip".into()));
             let (_, cid) = lib.change_film(&a.id, |f| {
-                let tid = f
+                let tr = f
                     .tracks
                     .iter()
                     .find(|t| t.id.eq_ignore_ascii_case(&track) || t.code.eq_ignore_ascii_case(&track))
-                    .map(|t| t.id.clone())
                     .with_context(|| format!("No track \"{track}\" on this film."))?;
-                let id = f.next_id("c");
-                f.clips.push(FilmClip {
-                    id: id.clone(),
-                    track_id: tid,
-                    kind,
-                    name: cname,
-                    start: start.max(0.0),
-                    duration: duration.max(0.2),
-                    file: Some(file),
-                    volume,
-                    ..Default::default()
-                });
-                Ok(id)
+                let tid = tr.id.clone();
+                let is_video_track = tr.kind == TrackKind::Video;
+                if kind == ClipKind::Shot && is_video_track {
+                    let with_audio = artlab_pipeline::probe_video(&file).ok().is_none_or(|p| p.has_sound);
+                    let (vid_id, _) = f.add_video_clip(tid, cname, start.max(0.0), duration.max(0.2), None, Some(file), with_audio);
+                    if let Some(a) = f.clip_audio_partner_mut(&vid_id) {
+                        a.volume = volume;
+                    }
+                    Ok(vid_id)
+                } else {
+                    let id = f.next_id("c");
+                    f.clips.push(FilmClip {
+                        id: id.clone(),
+                        track_id: tid,
+                        kind,
+                        name: cname,
+                        start: start.max(0.0),
+                        duration: duration.max(0.2),
+                        file: Some(file),
+                        volume,
+                        ..Default::default()
+                    });
+                    Ok(id)
+                }
             })?;
             println!("{cid}");
         }

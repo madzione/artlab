@@ -117,6 +117,15 @@ pub enum TrackKind {
     Audio,
 }
 
+/// A named group of tracks on a film's timeline (can combine video and/or audio tracks).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackGroup {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub color_idx: usize,
+}
+
 /// One horizontal track line on a film's timeline.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -134,6 +143,9 @@ pub struct FilmTrack {
     pub locked: bool,
     /// Track volume gain (0.0..=1.5, 1.0 = 0 dB).
     pub volume: f32,
+    /// Optional track group id (`FilmInfo::track_groups`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
 }
 
 impl Default for FilmTrack {
@@ -149,6 +161,7 @@ impl Default for FilmTrack {
             solo: false,
             locked: false,
             volume: 1.0,
+            group_id: None,
         }
     }
 }
@@ -200,17 +213,6 @@ impl Transition {
     }
 }
 
-/// What happens to a video shot's own generated audio.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ClipAudioMode {
-    #[default]
-    Keep,
-    Mute,
-    /// Detached onto an audio track so it can slide independently across cuts.
-    Unlinked,
-}
-
 /// One clip on any video or audio track of a film.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -234,6 +236,9 @@ pub struct FilmClip {
     /// Direct file path (used for external audio/picture files not backed by an asset).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<PathBuf>,
+    /// Shared clip group id: clips with the same `group_id` move, trim and delete together (e.g. a video clip and its audio line).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
 
     // ── Shot generation controls ──
     pub gen_mode: ShotGenMode,
@@ -261,7 +266,6 @@ pub struct FilmClip {
     pub subtitle_text: String,
 
     // ── Audio controls ──
-    pub audio_mode: ClipAudioMode,
     /// Gain multiplier (0.0..=1.5, 1.0 = 0 dB).
     pub volume: f32,
     pub fade_in: f64,
@@ -272,8 +276,13 @@ pub struct FilmClip {
     pub duck: bool,
     /// Loop audio clip to fill its timeline duration.
     pub looped: bool,
-    /// For unlinked audio clips: the video clip id this audio was separated from.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+
+    // ── Legacy pre-grouping fields (read for transparent migration only) ──
+    #[doc(hidden)]
+    #[serde(default, rename = "audio_mode", skip_serializing)]
+    pub legacy_audio_mode: Option<String>,
+    #[doc(hidden)]
+    #[serde(default, skip_serializing)]
     pub linked_from: Option<String>,
 }
 
@@ -290,6 +299,7 @@ impl Default for FilmClip {
             asset: None,
             version: None,
             file: None,
+            group_id: None,
             gen_mode: ShotGenMode::Text,
             start_frame: None,
             end_frame: None,
@@ -307,13 +317,13 @@ impl Default for FilmClip {
             opacity: 1.0,
             title_text: String::new(),
             subtitle_text: String::new(),
-            audio_mode: ClipAudioMode::Keep,
             volume: 1.0,
             fade_in: 0.1,
             fade_out: 0.1,
             pan: 0.0,
             duck: false,
             looped: false,
+            legacy_audio_mode: None,
             linked_from: None,
         }
     }
@@ -343,6 +353,9 @@ pub struct FilmInfo {
     /// Pinned cast, places and voices (`@tag`).
     pub cast: Vec<FilmRef>,
     pub tracks: Vec<FilmTrack>,
+    /// Named groups of tracks (video and/or audio tracks grouped together).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub track_groups: Vec<TrackGroup>,
     pub clips: Vec<FilmClip>,
     /// Monotonic counter for generating unique track/clip/ref ids within the film.
     pub seq: u64,
@@ -357,6 +370,7 @@ impl Default for FilmInfo {
             look: String::new(),
             cast: Vec::new(),
             tracks: Self::default_tracks(),
+            track_groups: Vec::new(),
             clips: Vec::new(),
             seq: 10,
         }
@@ -507,8 +521,187 @@ impl FilmInfo {
         }
         self.tracks.remove(pos);
         self.clips.retain(|c| c.track_id != track_id);
+        self.prune_track_groups();
+        self.prune_singleton_clip_groups();
         self.renumber_tracks();
         true
+    }
+
+    /// Create a named group containing `track_ids` (any mix of video and/or audio tracks). Returns the new group id.
+    pub fn group_tracks(&mut self, track_ids: &[String], name: Option<&str>) -> Option<String> {
+        let valid: Vec<String> = track_ids.iter().filter(|id| self.tracks.iter().any(|t| &t.id == *id)).cloned().collect();
+        if valid.is_empty() {
+            return None;
+        }
+        let gid = self.next_id("tg");
+        let num = self.track_groups.len() + 1;
+        let label = name
+            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("Group {num}"));
+        let color_idx = self.track_groups.len();
+        self.track_groups.push(TrackGroup { id: gid.clone(), name: label, color_idx });
+        for t in &mut self.tracks {
+            if valid.contains(&t.id) {
+                t.group_id = Some(gid.clone());
+            }
+        }
+        self.prune_track_groups();
+        Some(gid)
+    }
+
+    /// Add `track_id` to an existing track group.
+    pub fn add_track_to_group(&mut self, track_id: &str, group_id: &str) -> bool {
+        if !self.track_groups.iter().any(|g| g.id == group_id) {
+            return false;
+        }
+        let Some(t) = self.tracks.iter_mut().find(|t| t.id == track_id) else {
+            return false;
+        };
+        t.group_id = Some(group_id.to_string());
+        self.prune_track_groups();
+        true
+    }
+
+    /// Remove `track_id` from its track group (pruning the group if empty).
+    pub fn remove_track_from_group(&mut self, track_id: &str) -> bool {
+        let Some(t) = self.tracks.iter_mut().find(|t| t.id == track_id) else {
+            return false;
+        };
+        if t.group_id.take().is_none() {
+            return false;
+        }
+        self.prune_track_groups();
+        true
+    }
+
+    /// Dissolve a track group, leaving all its tracks intact and ungrouped.
+    pub fn ungroup_tracks(&mut self, group_id: &str) -> bool {
+        let before = self.track_groups.len();
+        self.track_groups.retain(|g| g.id != group_id);
+        for t in &mut self.tracks {
+            if t.group_id.as_deref() == Some(group_id) {
+                t.group_id = None;
+            }
+        }
+        self.track_groups.len() != before
+    }
+
+    /// Rename an existing track group.
+    pub fn rename_track_group(&mut self, group_id: &str, name: &str) -> bool {
+        let clean: String = name.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(32).collect();
+        if clean.is_empty() {
+            return false;
+        }
+        if let Some(g) = self.track_groups.iter_mut().find(|g| g.id == group_id) {
+            g.name = clean;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Mute/hide (`muted = true`) or unmute/show (`muted = false`) every track in `group_id`.
+    pub fn set_track_group_muted(&mut self, group_id: &str, muted: bool) {
+        for t in self.tracks.iter_mut().filter(|t| t.group_id.as_deref() == Some(group_id)) {
+            if t.kind == TrackKind::Video {
+                t.visible = !muted;
+            } else {
+                t.muted = muted;
+            }
+        }
+    }
+
+    /// Lock or unlock every track in `group_id`.
+    pub fn set_track_group_locked(&mut self, group_id: &str, locked: bool) {
+        for t in self.tracks.iter_mut().filter(|t| t.group_id.as_deref() == Some(group_id)) {
+            t.locked = locked;
+        }
+    }
+
+    fn prune_track_groups(&mut self) {
+        let tracks = &self.tracks;
+        self.track_groups.retain(|g| tracks.iter().any(|t| t.group_id.as_deref() == Some(g.id.as_str())));
+    }
+
+    /// Group two or more clips across any tracks so they move, trim and delete together.
+    pub fn group_clips(&mut self, clip_ids: &[String]) -> Option<String> {
+        let mut unique: Vec<String> = Vec::new();
+        for id in clip_ids {
+            if self.clips.iter().any(|c| &c.id == id) && !unique.contains(id) {
+                unique.push(id.clone());
+            }
+        }
+        if unique.len() < 2 {
+            return None;
+        }
+        let gid = self.next_id("cg");
+        for c in &mut self.clips {
+            if unique.contains(&c.id) {
+                c.group_id = Some(gid.clone());
+            }
+        }
+        self.prune_singleton_clip_groups();
+        Some(gid)
+    }
+
+    /// Dissolve the clip group `group_id` so its clips can move, trim and delete independently.
+    pub fn ungroup_clips(&mut self, group_id: &str) -> bool {
+        let mut changed = false;
+        for c in &mut self.clips {
+            if c.group_id.as_deref() == Some(group_id) {
+                c.group_id = None;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Ungroup the group containing `clip_id`.
+    pub fn ungroup_clip(&mut self, clip_id: &str) -> bool {
+        let Some(gid) = self.clips.iter().find(|c| c.id == clip_id).and_then(|c| c.group_id.clone()) else {
+            return false;
+        };
+        self.ungroup_clips(&gid)
+    }
+
+    /// All clip ids belonging to `clip_id`'s group (or just `[clip_id]` if ungrouped).
+    pub fn group_members(&self, clip_id: &str) -> Vec<String> {
+        let Some(clip) = self.clips.iter().find(|c| c.id == clip_id) else {
+            return Vec::new();
+        };
+        let Some(gid) = &clip.group_id else {
+            return vec![clip.id.clone()];
+        };
+        self.clips.iter().filter(|c| c.group_id.as_deref() == Some(gid.as_str())).map(|c| c.id.clone()).collect()
+    }
+
+    /// Find the grouped `ClipKind::Audio` partner clip for a video clip, if any.
+    pub fn clip_audio_partner(&self, clip_id: &str) -> Option<&FilmClip> {
+        let gid = self.clips.iter().find(|c| c.id == clip_id)?.group_id.as_deref()?;
+        self.clips.iter().find(|c| c.id != clip_id && c.group_id.as_deref() == Some(gid) && c.kind == ClipKind::Audio)
+    }
+
+    /// Mutable lookup for the grouped `ClipKind::Audio` partner clip of a video clip.
+    pub fn clip_audio_partner_mut(&mut self, clip_id: &str) -> Option<&mut FilmClip> {
+        let gid = self.clips.iter().find(|c| c.id == clip_id)?.group_id.clone()?;
+        self.clips.iter_mut().find(|c| c.id != clip_id && c.group_id.as_deref() == Some(gid.as_str()) && c.kind == ClipKind::Audio)
+    }
+
+    /// Clear `group_id` on any clip that has become the sole remaining member of its group.
+    pub fn prune_singleton_clip_groups(&mut self) {
+        let counts: std::collections::HashMap<String, usize> =
+            self.clips.iter().filter_map(|c| c.group_id.as_ref()).fold(std::collections::HashMap::new(), |mut m, g| {
+                *m.entry(g.clone()).or_insert(0) += 1;
+                m
+            });
+        for c in &mut self.clips {
+            if let Some(g) = &c.group_id
+                && counts.get(g).copied().unwrap_or(0) < 2
+            {
+                c.group_id = None;
+            }
+        }
     }
 
     /// Move a track one position up or down within its own kind (Video stays above Audio).
@@ -556,10 +749,8 @@ impl FilmInfo {
         for (k, idx) in v_indices.into_iter().enumerate() {
             self.tracks[idx].code = format!("V{}", v_total - k);
         }
-        let mut a_num = 1usize;
-        for t in self.tracks.iter_mut().filter(|t| t.kind == TrackKind::Audio) {
+        for (a_num, t) in (1usize..).zip(self.tracks.iter_mut().filter(|t| t.kind == TrackKind::Audio)) {
             t.code = format!("A{a_num}");
-            a_num += 1;
         }
     }
 
@@ -615,20 +806,49 @@ impl FilmInfo {
         unique
     }
 
-    /// Unlink a video shot's audio onto `A1` (creating `A1` if missing). Returns the new audio clip id.
-    pub fn unlink_audio(&mut self, clip_id: &str) -> Option<String> {
-        let idx = self.clips.iter().position(|c| c.id == clip_id && c.kind == ClipKind::Shot)?;
-        if self.clips[idx].audio_mode == ClipAudioMode::Unlinked {
+    /// Pick the best audio track for a clip spanning `[start, start + duration)` (preferring `A1` or the first
+    /// audio track without an overlapping clip, creating `A1` if no audio track exists).
+    pub fn pick_audio_track_for(&mut self, start: f64, duration: f64) -> String {
+        let end = start + duration.max(0.05);
+        let audio_ids: Vec<String> = self.tracks.iter().filter(|t| t.kind == TrackKind::Audio).map(|t| t.id.clone()).collect();
+        if audio_ids.is_empty() {
+            return self.add_track(TrackKind::Audio, Some("Voices & clip sound"));
+        }
+        for tid in &audio_ids {
+            let overlaps = self.clips.iter().any(|c| c.track_id == *tid && c.start < end - 0.02 && c.end() > start + 0.02);
+            if !overlaps {
+                return tid.clone();
+            }
+        }
+        audio_ids[0].clone()
+    }
+
+    /// Ensure a ready (non-silent) video clip has its paired clip audio line on an audio track, automatically
+    /// grouped with the video clip. Updates the existing grouped audio partner if one already exists.
+    pub fn ensure_clip_audio(&mut self, video_clip_id: &str) -> Option<String> {
+        let idx = self.clips.iter().position(|c| c.id == video_clip_id && c.kind == ClipKind::Shot)?;
+        if self.clips[idx].is_planned() || self.clips[idx].silent {
             return None;
         }
-        let a_tid = self
-            .tracks
-            .iter()
-            .find(|t| t.kind == TrackKind::Audio)
-            .map(|t| t.id.clone())
-            .unwrap_or_else(|| self.add_track(TrackKind::Audio, Some("Voices & clip sound")));
+        // If already grouped with an audio clip, keep it synced (asset/version/file/duration) and return it.
+        if let Some(gid) = self.clips[idx].group_id.clone()
+            && let Some(a_idx) = self
+                .clips
+                .iter()
+                .position(|c| c.id != video_clip_id && c.group_id.as_deref() == Some(gid.as_str()) && c.kind == ClipKind::Audio)
+        {
+            let src = self.clips[idx].clone();
+            let a = &mut self.clips[a_idx];
+            a.asset = src.asset;
+            a.version = src.version;
+            a.file = src.file;
+            a.duration = src.duration;
+            return Some(a.id.clone());
+        }
         let src = self.clips[idx].clone();
-        self.clips[idx].audio_mode = ClipAudioMode::Unlinked;
+        let gid = src.group_id.clone().unwrap_or_else(|| self.next_id("cg"));
+        self.clips[idx].group_id = Some(gid.clone());
+        let a_tid = self.pick_audio_track_for(src.start, src.duration);
         let new_id = self.next_id("a");
         self.clips.push(FilmClip {
             id: new_id.clone(),
@@ -641,14 +861,73 @@ impl FilmInfo {
             asset: src.asset,
             version: src.version,
             file: src.file,
+            group_id: Some(gid),
             volume: src.volume,
             fade_in: src.fade_in.max(0.1),
             fade_out: src.fade_out.max(0.1),
             pan: src.pan,
-            linked_from: Some(src.id),
             ..Default::default()
         });
         Some(new_id)
+    }
+
+    /// Add a video clip onto `track_id` and (when `with_audio` is true) automatically create and group its clip audio line.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_video_clip(
+        &mut self,
+        track_id: String,
+        name: String,
+        start: f64,
+        duration: f64,
+        asset: Option<AssetId>,
+        file: Option<PathBuf>,
+        with_audio: bool,
+    ) -> (String, Option<String>) {
+        let vid_id = self.next_id("c");
+        self.clips.push(FilmClip {
+            id: vid_id.clone(),
+            track_id,
+            kind: ClipKind::Shot,
+            name,
+            start,
+            duration,
+            asset,
+            file,
+            volume: 0.9,
+            ..Default::default()
+        });
+        let audio_id = if with_audio { self.ensure_clip_audio(&vid_id) } else { None };
+        (vid_id, audio_id)
+    }
+
+    /// Migrate legacy film clips (saved with `audio_mode: "keep"` before auto-grouped clip audio) into paired
+    /// audio clips grouped with their video clips. Returns `true` if any clips were migrated.
+    pub fn migrate_legacy_audio(&mut self) -> bool {
+        let already_unlinked: std::collections::HashSet<String> = self.clips.iter().filter_map(|c| c.linked_from.clone()).collect();
+        let candidates: Vec<String> = self
+            .clips
+            .iter()
+            .filter(|c| {
+                c.kind == ClipKind::Shot
+                    && !c.is_planned()
+                    && !c.silent
+                    && c.group_id.is_none()
+                    && !already_unlinked.contains(&c.id)
+                    && c.legacy_audio_mode.as_deref() == Some("keep")
+            })
+            .map(|c| c.id.clone())
+            .collect();
+        let mut changed = false;
+        for cid in candidates {
+            if self.ensure_clip_audio(&cid).is_some() {
+                changed = true;
+            }
+        }
+        for c in &mut self.clips {
+            c.legacy_audio_mode = None;
+            c.linked_from = None;
+        }
+        changed
     }
 
     /// Whether a track is effectively audible during playback/render (respecting Mute & Solo).
@@ -777,18 +1056,74 @@ mod tests {
     }
 
     #[test]
-    fn pin_ref_deduplicates_and_unlink_audio_creates_a1_clip() {
+    fn pin_ref_deduplicates_and_auto_grouped_clip_audio_and_track_groups() {
         let mut info = FilmInfo::default();
         let t1 = info.pin_ref("Fox Courier!", FilmRefKind::Picture, "Fox", None, PathBuf::from("fox.png"));
         let t2 = info.pin_ref("Fox Courier!", FilmRefKind::Picture, "Fox 2", None, PathBuf::from("fox2.png"));
         assert_eq!((t1.as_str(), t2.as_str()), ("fox_courier", "fox_courier_2"));
 
-        let s1 = info.add_planned_shot(ShotGenMode::Text, Some("Opening"), "Hi", 5.0);
-        let a_id = info.unlink_audio(&s1).unwrap();
-        assert_eq!(info.clips.iter().find(|c| c.id == s1).unwrap().audio_mode, ClipAudioMode::Unlinked);
+        // Adding a video clip with audio automatically creates & groups its audio line on A1.
+        let (v_id, a_id) = info.add_video_clip("v1".into(), "Opening".into(), 0.0, 5.0, None, Some(PathBuf::from("opening.mp4")), true);
+        let a_id = a_id.expect("paired audio clip should be created");
+        let v_clip = info.clips.iter().find(|c| c.id == v_id).unwrap();
         let a_clip = info.clips.iter().find(|c| c.id == a_id).unwrap();
         assert_eq!(a_clip.kind, ClipKind::Audio);
-        assert_eq!(a_clip.linked_from.as_deref(), Some(s1.as_str()));
+        assert!(v_clip.group_id.is_some());
+        assert_eq!(v_clip.group_id, a_clip.group_id);
+        assert_eq!(info.clip_audio_partner(&v_id).map(|c| c.id.as_str()), Some(a_id.as_str()));
+
+        // Ungrouping separates them cleanly so they can move independently.
+        assert!(info.ungroup_clip(&v_id));
+        assert!(info.clips.iter().find(|c| c.id == v_id).unwrap().group_id.is_none());
+        assert!(info.clips.iter().find(|c| c.id == a_id).unwrap().group_id.is_none());
+
+        // Manual clip grouping re-links them.
+        let cg = info.group_clips(&[v_id.clone(), a_id.clone()]).unwrap();
+        assert_eq!(info.group_members(&v_id).len(), 2);
+        assert!(info.ungroup_clips(&cg));
+
+        // Track grouping across video & audio tracks supports rename, group mute/hide, lock, and ungroup.
+        let tg = info.group_tracks(&["v1".into(), "a1".into()], Some("Main Scene")).unwrap();
+        assert_eq!(info.track_groups.len(), 1);
+        assert!(info.rename_track_group(&tg, "Hero Track Group"));
+        assert_eq!(info.track_groups[0].name, "Hero Track Group");
+        info.set_track_group_muted(&tg, true);
+        assert!(!info.tracks.iter().find(|t| t.id == "v1").unwrap().visible);
+        assert!(info.tracks.iter().find(|t| t.id == "a1").unwrap().muted);
+        info.set_track_group_locked(&tg, true);
+        assert!(info.tracks.iter().find(|t| t.id == "v1").unwrap().locked);
+        assert!(info.tracks.iter().find(|t| t.id == "a1").unwrap().locked);
+        assert!(info.ungroup_tracks(&tg));
+        assert!(info.track_groups.is_empty());
+        assert!(info.tracks.iter().all(|t| t.group_id.is_none()));
+    }
+
+    #[test]
+    fn legacy_audio_mode_keep_migrates_to_grouped_audio_clip() {
+        let legacy_json = serde_json::json!({
+            "tracks": FilmInfo::default_tracks(),
+            "clips": [{
+                "id": "s1",
+                "track_id": "v1",
+                "kind": "shot",
+                "name": "Legacy Shot",
+                "start": 0.0,
+                "duration": 4.0,
+                "file": "shot.mp4",
+                "audio_mode": "keep",
+                "volume": 0.85
+            }],
+            "seq": 20
+        });
+        let mut info: FilmInfo = serde_json::from_value(legacy_json).unwrap();
+        assert!(info.migrate_legacy_audio());
+        assert_eq!(info.clips.len(), 2);
+        let audio = info.clip_audio_partner("s1").expect("legacy keep shot should migrate to grouped audio clip");
+        assert_eq!(audio.kind, ClipKind::Audio);
+        assert_eq!(audio.track_id, "a1");
+        assert!((audio.volume - 0.85).abs() < 1e-4);
+        // Re-running migration is idempotent.
+        assert!(!info.migrate_legacy_audio());
     }
 
     #[test]
