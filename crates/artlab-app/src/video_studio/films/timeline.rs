@@ -14,6 +14,9 @@ use crate::theme::{
 use crate::ui::{thumb, truncate};
 
 const HEADER_H: f32 = 34.0;
+const STAGE_GAP: f32 = 8.0;
+const MIN_STAGE_H: f32 = 140.0;
+const MIN_TIMELINE_H: f32 = 160.0;
 const TRACK_HEADER_W: f32 = 224.0;
 const RULER_H: f32 = 24.0;
 const STORY_TRACK_H: f32 = 74.0;
@@ -50,12 +53,39 @@ pub(crate) fn show(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Context, 
     header(ui, studio, header_r);
 
     let body_top = header_r.max.y + 8.0;
-    let body_h = (area.max.y - body_top).max(200.0);
-    let stage_h = (body_h * 0.43).clamp(190.0, 380.0);
+    let body_h = (area.max.y - body_top).max(MIN_STAGE_H + MIN_TIMELINE_H + STAGE_GAP);
+    let max_stage_h = (body_h - MIN_TIMELINE_H - STAGE_GAP).max(MIN_STAGE_H);
+    let stage_h = match studio.video.films.stage_ratio {
+        Some(ratio) => (body_h * ratio).clamp(MIN_STAGE_H, max_stage_h),
+        None => (body_h * 0.43).clamp(190.0, 380.0_f32.min(max_stage_h)),
+    };
     let stage_r = Rect::from_min_size(pos2(area.min.x, body_top), vec2(area.width(), stage_h));
-    let tl_r = Rect::from_min_max(pos2(area.min.x, stage_r.max.y + 8.0), area.max);
+    let split_r = Rect::from_min_size(pos2(area.min.x, stage_r.max.y), vec2(area.width(), STAGE_GAP));
+    let tl_r = Rect::from_min_max(pos2(area.min.x, split_r.max.y), area.max);
 
     preview_stage(ui, studio, ctx, stage_r);
+
+    // Draggable horizontal splitter between preview stage and timeline.
+    let hit_r = split_r.expand2(vec2(0.0, 3.0));
+    let split_resp = ui.interact(hit_r, ui.id().with("film-stage-splitter"), Sense::click_and_drag());
+    let active = split_resp.hovered() || split_resp.dragged();
+    if active {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+        ui.painter().hline(split_r.x_range(), split_r.center().y, Stroke::new(1.5, theme::faded(*ACCENT, 0.5)));
+    }
+    let grip = Rect::from_center_size(split_r.center(), vec2(44.0, 3.0));
+    ui.painter().rect_filled(grip, 2, if active { *ACCENT } else { *EDGE });
+    if split_resp.dragged()
+        && let Some(pos) = split_resp.interact_pointer_pos()
+    {
+        let new_h = (pos.y - body_top - STAGE_GAP * 0.5).clamp(MIN_STAGE_H, max_stage_h);
+        studio.video.films.stage_ratio = Some((new_h / body_h).clamp(0.1, 0.9));
+    }
+    if split_resp.double_clicked() {
+        studio.video.films.stage_ratio = None;
+    }
+    split_resp.on_hover_text("Drag to resize preview · double-click to reset");
+
     timeline(ui, studio, tl_r);
 }
 

@@ -74,6 +74,8 @@ pub struct FilmsState {
     pub px_per_sec: f32,
     /// Horizontal scroll offset of the timeline lanes.
     pub scroll_x: f32,
+    /// User-adjusted preview stage height fraction of the center body (`None` = default layout).
+    pub stage_ratio: Option<f32>,
     /// Collapsible "Join transition & clip audio" section in the Shot tab.
     pub mix_open: bool,
     /// Active drag interaction on the timeline: `(clip_id, mode, start_pointer_x, orig_start, orig_dur)`.
@@ -119,6 +121,7 @@ impl FilmsState {
             audio: audio::FilmAudio::new(),
             px_per_sec: 34.0,
             scroll_x: 0.0,
+            stage_ratio: None,
             mix_open: false,
             drag: None,
             picking: None,
@@ -1091,6 +1094,59 @@ mod tests {
         click_at(&ctx, &mut studio, egui::pos2(591.0, 516.0));
         assert_eq!(studio.video.films.info.tracks.len(), tracks_before - 1, "clicking V2 trash icon must remove the V2 track");
         assert!(studio.video.films.info.tracks.iter().all(|t| t.id != "v2"));
+    }
+
+    #[test]
+    fn preview_stage_splitter_resizes_and_double_click_resets() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut studio = test_studio(dir.path());
+        create_new(&mut studio, "Resize Test");
+
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        run_frame(&ctx, &mut studio, Vec::new());
+        assert!(studio.video.films.stage_ratio.is_none());
+
+        // On 1600x960, header ends at y = 46, body_top = 54, default stage_h = 380 => splitter center is y = 438.
+        let start = egui::pos2(900.0, 438.0);
+        let drag_down = egui::pos2(900.0, 610.0);
+        run_frame(&ctx, &mut studio, vec![egui::Event::PointerMoved(start)]);
+        run_frame(
+            &ctx,
+            &mut studio,
+            vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton {
+                    pos: start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        run_frame(&ctx, &mut studio, vec![egui::Event::PointerMoved(drag_down)]);
+        run_frame(
+            &ctx,
+            &mut studio,
+            vec![
+                egui::Event::PointerMoved(drag_down),
+                egui::Event::PointerButton {
+                    pos: drag_down,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let bigger = studio.video.films.stage_ratio.expect("dragging splitter must set stage_ratio");
+        assert!(bigger > 0.55, "dragging splitter down should enlarge preview beyond default: got {bigger}");
+
+        // Double-click at the new splitter position resets to default.
+        let new_split_y = 54.0 + 894.0 * bigger + 4.0;
+        let reset_pos = egui::pos2(900.0, new_split_y);
+        click_at(&ctx, &mut studio, reset_pos);
+        click_at(&ctx, &mut studio, reset_pos);
+        assert!(studio.video.films.stage_ratio.is_none(), "double-clicking splitter should reset preview size");
     }
 
     #[test]
