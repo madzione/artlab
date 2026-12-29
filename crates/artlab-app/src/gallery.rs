@@ -425,8 +425,9 @@ fn card(
     let (r, resp) = ui.allocate_exact_size(vec2(w, w + 38.0), Sense::click());
     ui.painter().rect_filled(r, 10, if resp.hovered() { *CARD_HI } else { *CARD });
     let img = egui::Rect::from_min_size(r.min + vec2(4.0, 4.0), vec2(w - 8.0, w - 8.0));
+    let in_films = studio.mode == Mode::Video && studio.video.tool == crate::video_studio::VideoPanel::Films;
     if a.want == Want::Music {
-        music_card(ui, studio, ctx, &a.id, pic, img);
+        music_card(ui, studio, ctx, &a.id, pic, img, in_films);
         if let Some(c) = record_cover {
             let r = egui::Rect::from_min_size(egui::pos2(img.max.x - 34.0, img.min.y + 5.0), vec2(29.0, 29.0));
             crate::music_studio::cover_in(ui, studio, ctx, Some(c), r, 128);
@@ -525,7 +526,6 @@ fn card(
     });
     // In Video › Films, draw a one-click "+ Add" button on Video, Picture and Music cards to append directly onto the film's timeline.
     let mut quick_add_to_film = false;
-    let in_films = studio.mode == Mode::Video && studio.video.tool == crate::video_studio::VideoPanel::Films;
     if in_films && matches!(a.want, Want::Video | Want::Picture | Want::Music) {
         let add_r = egui::Rect::from_min_max(egui::pos2(img.max.x - 54.0, img.max.y - 24.0), img.max - vec2(4.0, 4.0));
         let ar = ui.interact(add_r, ui.id().with(("film-add", &a.id)), Sense::click());
@@ -550,7 +550,7 @@ fn card(
                 }
             }
             Mode::Video if a.want == Want::Film => crate::video_studio::films::show_film(studio, &a.id),
-            Mode::Video if in_films => crate::video_studio::films::add_asset_to_film(studio, a),
+            Mode::Video if in_films => {}
             Mode::Video => crate::video_studio::show_video(studio, &a.id, None),
         }
     }
@@ -789,7 +789,15 @@ fn video_card(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Context, file:
 
 /// A music card: the version in use as a waveform (click or drag on it to play from there), its length in the
 /// corner, a play button over it.
-fn music_card(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Context, asset: &str, file: Option<&PathBuf>, img: egui::Rect) {
+fn music_card(
+    ui: &mut egui::Ui,
+    studio: &mut Studio,
+    ctx: &egui::Context,
+    asset: &str,
+    file: Option<&PathBuf>,
+    img: egui::Rect,
+    in_films: bool,
+) {
     ui.painter().rect_filled(img, 8, *theme::PANEL);
     let Some(file) = file else {
         ui.painter().text(img.center(), Align2::CENTER_CENTER, icon::MUSIC_NOTES, egui::FontId::proportional(22.0), *TEXT3);
@@ -823,14 +831,108 @@ fn music_card(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Context, asset
     let lab = egui::Rect::from_min_size(img.min + vec2(6.0, 6.0), g.size() + vec2(10.0, 6.0));
     ui.painter().rect_filled(lab, 5, theme::shade(200));
     ui.painter().galley(lab.min + vec2(5.0, 3.0), g, theme::OVER);
-    // Play or pause straight from the card.
-    let b = egui::Rect::from_center_size(img.right_bottom() - vec2(20.0, 20.0), vec2(28.0, 28.0));
+    // Play or pause straight from the card (shifted left of "+ Add" when in Films).
+    let play_center = if in_films { egui::pos2(img.max.x - 72.0, img.max.y - 16.0) } else { img.right_bottom() - vec2(20.0, 20.0) };
+    let radius = if in_films { 12.0 } else { 14.0 };
+    let b = egui::Rect::from_center_size(play_center, vec2(radius * 2.0, radius * 2.0));
     let resp = ui.interact(b, ui.id().with(("card-play", file)), Sense::click());
     let playing = here && state.playing;
-    ui.painter().circle_filled(b.center(), 14.0, if resp.hovered() { theme::EMBER } else { theme::shade(200) });
+    ui.painter().circle_filled(b.center(), radius, if resp.hovered() { theme::EMBER } else { theme::shade(200) });
     let glyph = if playing { icon::PAUSE } else { icon::PLAY };
-    ui.painter().text(b.center(), Align2::CENTER_CENTER, glyph, egui::FontId::proportional(14.0), theme::OVER);
+    ui.painter().text(
+        b.center(),
+        Align2::CENTER_CENTER,
+        glyph,
+        egui::FontId::proportional(if in_films { 12.5 } else { 14.0 }),
+        theme::OVER,
+    );
     if resp.on_hover_text(if playing { "Pause" } else { "Play" }).clicked() {
         studio.music.player.toggle(file);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use artlab_core::Settings;
+    use artlab_core::plan::Have;
+
+    #[test]
+    fn films_gallery_card_only_adds_via_plus_add_button() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Settings { library_dir: dir.path().join("lib"), models_dir: dir.path().join("models"), ..Default::default() };
+        let cfg = dir.path().join("settings.json");
+        s.save_to(&cfg).unwrap();
+        let mut studio = Studio::for_test(cfg).unwrap();
+        studio.mode = Mode::Video;
+        studio.video.tool = crate::video_studio::VideoPanel::Films;
+
+        crate::video_studio::films::create_new(&mut studio, "Gallery Click Test");
+        let pic = studio.runner.library().create(Have::Idea, Want::Picture, "Still", "", 0, vec![Step::Picture]).unwrap();
+        studio.refresh_assets();
+        let clips_before = studio.video.films.info.clips.len();
+
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut viewer = ViewerState::default();
+        let mut card_rect = egui::Rect::NOTHING;
+
+        let run = |studio: &mut Studio, viewer: &mut ViewerState, events: Vec<egui::Event>, out_r: &mut egui::Rect| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 400.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let start = ui.cursor().min;
+                card(ui, studio, viewer, &ctx, &pic, None, 140.0, None, &[], None);
+                *out_r = egui::Rect::from_min_size(start, vec2(140.0, 178.0));
+            });
+            out.textures_delta.clear();
+        };
+
+        let click = |studio: &mut Studio, viewer: &mut ViewerState, pos: egui::Pos2, out_r: &mut egui::Rect| {
+            run(studio, viewer, vec![egui::Event::PointerMoved(pos)], out_r);
+            run(
+                studio,
+                viewer,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                out_r,
+            );
+            run(
+                studio,
+                viewer,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                out_r,
+            );
+        };
+
+        run(&mut studio, &mut viewer, Vec::new(), &mut card_rect);
+        // Click the card body (top-left of image area, well away from "+ Add").
+        let body_pos = card_rect.min + vec2(30.0, 30.0);
+        click(&mut studio, &mut viewer, body_pos, &mut card_rect);
+        assert_eq!(studio.video.films.info.clips.len(), clips_before, "clicking the card body must not add to film tracks");
+
+        // Click the "+ Add" button in the bottom-right of the card image area.
+        let img = egui::Rect::from_min_size(card_rect.min + vec2(4.0, 4.0), vec2(132.0, 132.0));
+        let add_pos = egui::pos2(img.max.x - 24.0, img.max.y - 12.0);
+        click(&mut studio, &mut viewer, add_pos, &mut card_rect);
+        assert_eq!(studio.video.films.info.clips.len(), clips_before + 1, "clicking '+ Add' must add the asset to film tracks");
     }
 }
