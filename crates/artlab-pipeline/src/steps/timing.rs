@@ -14,12 +14,13 @@ use artlab_core::settings::{FastWay, ModelEngine, RefineEngine, SetModel};
 use artlab_core::timings::{Run, Work};
 use artlab_core::{Asset, Library};
 use artlab_engines::catalog::{BEN3, REALESRGAN, Resolved, SAM3, SD_VULKAN, WTIVO_ENGINE};
-use artlab_engines::{audiocpp, ultratex, video as h3};
+use artlab_engines::{audiocpp, bs_roformer, ultratex, video as h3};
 use artlab_geo::studio::{self, SIZE_STEP};
 
 use super::extract::{ExtractJob, FindJob, Look};
 use super::image_studio::{self, ImageJob, ImageTool, Transparency};
 use super::music::MusicJob;
+use super::separate::SeparateJob;
 use super::video::{VideoJob, VideoTool};
 use super::words::{WordsJob, WordsTask};
 use super::{Editor, MoveJob, SkinJob, SkinStage, d3v3_model, refine, texture};
@@ -317,6 +318,15 @@ pub fn music(s: &Settings, r: &Resolved, job: &MusicJob) -> Work {
     let r = &r.with_set(SetModel::AceMusic, job.set.as_deref());
     let model = r.ace_music().map(|p| name(&p)).unwrap_or_default();
     music_work(engine(s, &r.audiocpp), model, job.sampler.id().into(), job.loop_depth as u64, job.score, job.steps, job.seconds as f64)
+}
+
+pub fn separate(s: &Settings, r: &Resolved, job: &SeparateJob) -> Work {
+    let model = r.bs_roformer_sw().map(|p| name(&p)).unwrap_or_default();
+    let secs = if job.seconds > 0.0 { job.seconds } else { artlab_core::sound::seconds_of(&job.source).unwrap_or(60.0) };
+    Work::new("music separate", model, bs_roformer::estimate_seconds(secs, job.overlap))
+        .with("engine", engine(s, &r.audiocpp))
+        .with("overlap", job.overlap)
+        .size(format!("{secs:.0} s"))
 }
 
 pub fn words(s: &Settings, r: &Resolved, job: &WordsJob) -> Work {
@@ -699,6 +709,16 @@ mod tests {
         let vid =
             VideoJob { words: secret.into(), sound: secret.into(), music: secret.into(), seed: Some(987_654_321), ..Default::default() };
         let mus = MusicJob { words: secret.into(), lyrics: secret.into(), seed: Some(987_654_321), ..Default::default() };
+        let sep = SeparateJob {
+            source: secret.into(),
+            source_asset: Some(secret.into()),
+            source_name: secret.into(),
+            source_version: Some("v1".into()),
+            stems: vec![bs_roformer::Stem::Vocals],
+            instrumental: false,
+            overlap: 4,
+            seconds: 30.0,
+        };
         let wrd = WordsJob { text: secret.into(), change: secret.into(), instruction: Some(secret.into()), ..Default::default() };
         let opts = RunOptions { seed: Some(987_654_321), names: Some(vec![secret.into()]), ..Default::default() };
         let on = Subject::new(Want::Prop, false);
@@ -712,6 +732,7 @@ mod tests {
             image(&s, &r, &img),
             video(&s, &r, &vid, None),
             music(&s, &r, &mus),
+            separate(&s, &r, &sep),
             words(&s, &r, &wrd),
         ];
         all.extend(Step::ALL.iter().map(|st| step(&s, &r, &lib, *st, on, &opts)));

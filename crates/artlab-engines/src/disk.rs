@@ -55,7 +55,7 @@ pub struct DiskUse {
 fn studio_of(set: &WeightSet) -> Option<SetModel> {
     match set.id {
         id if [catalog::QWEN_IMAGE_21.id, catalog::QWEN_TURBO.id, catalog::TAEQI.id].contains(&id) => Some(SetModel::QwenImage),
-        id if id == catalog::ACE_MUSIC.id || id == catalog::MUSIC_CAPTIONER.id => Some(SetModel::AceMusic),
+        id if [catalog::ACE_MUSIC.id, catalog::MUSIC_CAPTIONER.id, catalog::BS_ROFORMER_SW.id].contains(&id) => Some(SetModel::AceMusic),
         id if id == catalog::HELPER.id => Some(SetModel::Helper),
         id if id == catalog::HYPERFLOW_H3.id || id == catalog::RELAYVSR.id || set.dir.starts_with(catalog::MINIMAX_H3.dir) => {
             Some(SetModel::H3)

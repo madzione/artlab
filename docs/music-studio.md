@@ -1,7 +1,7 @@
 # Music studio
 
-Songs and instrumentals with [ACE Music](https://acemusic.ai) V1 Flash, records to put them on, and tools to finish them. Three tools in the rail: **Generate**,
-**Records** and **Finish**.
+Songs and instrumentals with [ACE Music](https://acemusic.ai) V1 Flash, records to put them on, stem separation, and tools to finish them. Four tools in the rail: **Generate**,
+**Records**, **Separate** and **Finish**.
 
 ## Generate
 
@@ -42,6 +42,16 @@ A song can be on several records. Taking it off, or deleting a record, never del
 
 **The same singer on every song isn't guaranteed.** The model takes no reference voice. A precise voice in the artist style brings songs closer.
 
+## Separate
+
+Six-stem voice and instrument separation with **BS-RoFormer-SW** (`music separate <song-or-file> [--stems vocals,drums,bass,guitar,piano,other,instrumental] [--overlap 4] [--out-dir DIR]`).
+
+- **Source:** the song open in the player, or any audio/video file on disk (WAV, FLAC, MP3, OGG, Opus, M4A, AAC, AIFF). FFmpeg converts the input to 44.1 kHz stereo float32 WAV for the model. Audio files can also be dragged into the Music studio or brought in with `music import <file>`.
+- **Six stems in one pass:** **vocals**, **drums**, **bass**, **guitar**, **piano** and **other** share one backbone pass, so keeping more stems adds no GPU time. An optional **Instrumental** track sums the five non-vocal stems.
+- **Audition and custom mix:** each kept stem becomes a song in the Gallery with its own waveform and provenance. On the Separate stage, stems can be played, saved individually or into a folder, or summed in any subset into a new custom mix (pure Rust, no GPU).
+- **Overlap (`bs_roformer.num_overlap`):** 4 (Best, package default), 2 (Fast, ~2× faster) or 1 (Draft, single pass).
+- **Engine and weights:** runs in the same `audiocpp_cli` (`--task sep --family bs_roformer`) on Vulkan. Setup › Music offers [audio-cpp/audio.cpp-gguf](https://huggingface.co/audio-cpp/audio.cpp-gguf)'s Q8_0 GGUF (188 MB; upstream validation measured 0.999995 waveform cosine against F32), or artlab auto-discovers a `bs-roformer-sw-*.gguf` file placed in *My models*. The upstream BS-RoFormer-SW checkpoint does not declare a weights licence; separated stems record this in their provenance alongside the source audio's licences.
+
 ## Finish
 
 Plain signal processing in Rust, no model (`music finish <song>`): trim, fades, a **seamless loop** for games (the end is cross-faded into the start) and
@@ -66,13 +76,17 @@ artlab writes "AI-generated with ACE Music v1 Flash" into each WAV.
 
 | Alternative | Result |
 |---|---|
-| **ACE-Step** in audio.cpp | has covers, repainting and stems, which this model lacks. artlab offers one music model on purpose |
+| **ACE-Step** in audio.cpp | has covers, repainting and stems, which ACE Music V1 Flash lacks. Separate covers six-stem splitting for any song or audio file via BS-RoFormer-SW |
+| **HTDemucs 6-stem** | also supported by audio.cpp, but BS-RoFormer-SW separates vocals and instruments more cleanly |
+| **Standalone `BSRoformer.cpp` or ONNX Runtime** | would add another C++ engine or runtime; `audio.cpp` already ships with artlab and runs `bs_roformer` on Vulkan with F32-accumulating Flash Attention |
+| **F32 BS-RoFormer-SW weights (699 MB)** | Q8_0 (188 MB) is nearly 4× smaller and faster with 0.999995 waveform cosine against F32; an F32 file in *My models* is still auto-discovered |
 | **`audiocpp_server`** | would save four seconds per song and could play while composing, but keeps a second model on the card |
-| **F16 or Q4 weights** | Q8 is the engine's advice: Q4 lost two of eight lyric lines |
+| **F16 or Q4 weights** | Q8 is the engine's advice for ACE Music: Q4 lost two of eight lyric lines |
 | **MP3** | needs LAME in the FFmpeg build; FLAC and Opus cover saving |
 
 ## Known limits
 
-- No covers, stems or extending of an existing song.
+- No covers or extending of an existing song.
 - A song can end earlier than asked. The player and the record use the real length.
 - Neither the FLAC nor the Opus export has cross-fades between songs.
+- BS-RoFormer-SW operates at 44.1 kHz, so 48 kHz songs are resampled to 44.1 kHz when separated.

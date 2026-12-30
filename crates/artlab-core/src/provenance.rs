@@ -222,6 +222,16 @@ pub fn licence_of(component: &str) -> Option<Licence> {
         "audio.cpp" => {
             lic("audio.cpp (audiocpp_cli, ShugoAI)", "Apache-2.0", "https://github.com/0xShug0/audio.cpp", CommercialClear, None)
         }
+        // Separate in the Music studio: BS-RoFormer-SW six-stem (docs/music-studio.md#separate).
+        "bs-roformer-sw" => lic(
+            "BS-RoFormer-SW six-stem (vocals, drums, bass, guitar, piano, other; audio.cpp GGUF)",
+            "Not stated (community checkpoint)",
+            "https://huggingface.co/audio-cpp/audio.cpp-gguf/tree/main/BS-RoFormer-SW-GGUF",
+            Conditional,
+            Some(
+                "The upstream BS-RoFormer-SW checkpoint does not state a weights licence. Check rights before commercial use; separated stems also carry the rights of the source audio.",
+            ),
+        ),
         // Finish in the Music studio: trim, fades, loop, loudness (docs/music-studio.md).
         "artlab-sound" => lic("artlab's own sound finishing (trim, fades, loop, loudness)", "Apache-2.0", "", CommercialClear, None),
         // docs/video-studio.md#before-you-use-it-the-licence.
@@ -303,6 +313,7 @@ const KEYS: &[&str] = &[
     "xatlas",
     "ace-music-v1-flash",
     "audio.cpp",
+    "bs-roformer-sw",
     "artlab-sound",
     "minimax-h3",
     "ffmpeg",

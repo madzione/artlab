@@ -962,6 +962,16 @@ pub mod ffmpeg {
             .arg(out)
     }
 
+    /// Any sound or video file as 44.1 kHz stereo float32 WAV for BS-RoFormer-SW separation (docs/music-studio.md#separate).
+    pub fn sep_input(src: &Path, out: &Path) -> Invocation {
+        base().arg("-i").arg(src).args(["-map", "0:a:0", "-vn", "-ac", "2", "-ar", "44100", "-c:a", "pcm_f32le"]).arg(out)
+    }
+
+    /// Any sound or video file as a 16-bit stereo WAV for importing into the Music studio (keeps its sample rate).
+    pub fn import_music(src: &Path, out: &Path) -> Invocation {
+        base().arg("-i").arg(src).args(["-map", "0:a:0", "-vn", "-ac", "2", "-c:a", "pcm_s16le"]).arg(out)
+    }
+
     /// Frames `start`..`start + count` of `src` as an MJPEG AVI without sound, for sd.cpp's DGL clip loader (Upscale
     /// reads a clip in parts, `clip_parts`).
     pub fn part(src: &Path, start: u32, count: u32, out: &Path) -> Invocation {

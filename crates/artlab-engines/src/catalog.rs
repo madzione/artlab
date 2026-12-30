@@ -169,7 +169,7 @@ pub const PIXAL3D_MV: WeightSet = WeightSet {
     ],
 };
 
-pub const WEIGHT_SETS: [&WeightSet; 29] = [
+pub const WEIGHT_SETS: [&WeightSet; 30] = [
     &FLUX2_KLEIN,
     &PIXAL3D_SV,
     &BEN3,
@@ -190,6 +190,7 @@ pub const WEIGHT_SETS: [&WeightSet; 29] = [
     &TAEQI,
     &HELPER,
     &ACE_MUSIC,
+    &BS_ROFORMER_SW,
     &MUSIC_CAPTIONER,
     &MINIMAX_H3,
     &MINIMAX_H3_TURBO,
@@ -901,6 +902,23 @@ pub const ACE_MUSIC: WeightSet = WeightSet {
         pinned!(ace_music_rev, "LICENSE", "LICENSE", "a1a67b8bb86ac2b13a203a5029acf119c79b72f6e7c8715d848d5fe1316a4f16", 14_145),
         pinned!(ace_music_rev, "NOTICE", "NOTICE", "705f1579e9b0456149d9e16fc0659cd87ee2831b1966b1efd873e903714ae74c", 686),
     ],
+};
+
+/// BS-RoFormer-SW six-stem (Music studio: Separate, docs/music-studio.md#separate), as audio.cpp's Q8_0 GGUF package.
+/// Separates audio into vocals, drums, bass, guitar, piano and other in one pass on Vulkan.
+pub const BS_ROFORMER_SW: WeightSet = WeightSet {
+    id: "bs-roformer-sw",
+    label: "BS-RoFormer-SW six-stem (Music studio: Separate)",
+    dir: "bs-roformer-sw",
+    licence: "Upstream weights licence is not stated (community BS-RoFormer-SW six-stem checkpoint, GGUF by audio.cpp). \
+              Check rights before commercial use; separated stems carry the source audio's rights.",
+    optional: true,
+    files: &[WeightFile {
+        name: "bs-roformer-sw-q8_0.gguf",
+        url: "https://huggingface.co/audio-cpp/audio.cpp-gguf/resolve/0dc9c9307387635eb7731ae879671026c6994824/BS-RoFormer-SW-GGUF/bs-roformer-sw-q8_0.gguf",
+        sha256: "eaaa4319db0d486f228beb277849055f02fac20c51338b411d9f2aca97618c1c",
+        size: 188_281_088,
+    }],
 };
 
 /// What describes music (docs/prompt-helper.md#describe-a-song): the prompt helper hears speech only. Needs [`LLAMA_MUSIC`].
@@ -1743,15 +1761,15 @@ pub const AUDIOCPP: SourceBuild = SourceBuild {
     version: "3383761",
     repo: "https://github.com/0xShug0/audio.cpp.git",
     commit: "3383761b6a99419a538f7a1bca7e0ba378130288",
-    dir: "audiocpp-3383761",
+    dir: "audiocpp-3383761-s1",
     system: BuildSystem::CMake {
-        // Only the model artlab runs, of about a hundred (one of the others doesn't compile with Debian 12's GCC).
+        // Only the models artlab runs, of about a hundred (one of the others doesn't compile with Debian 12's GCC).
         flags: &[
             "-DENGINE_ENABLE_VULKAN=ON",
             "-DENGINE_ENABLE_NATIVE_CPU=OFF",
             "-DAUDIOCPP_DEPLOYMENT_BUILD=ON",
             "-DAUDIOCPP_MODEL_SET=custom",
-            "-DAUDIOCPP_MODELS=ace_music",
+            "-DAUDIOCPP_MODELS=ace_music,bs_roformer",
         ],
         targets: &["audiocpp_cli"],
     },
@@ -2279,6 +2297,19 @@ impl Resolved {
         })
     }
 
+    /// BS-RoFormer-SW six-stem (docs/music-studio.md#separate): an own override, artlab's download, or auto-discovered
+    /// in the model folders.
+    pub fn bs_roformer_sw(&self) -> Option<PathBuf> {
+        let file = BS_ROFORMER_SW.files[0].name;
+        if let Some(p) = self.model_files.get(&own_key(BS_ROFORMER_SW.id, file)).filter(|p| p.is_file()) {
+            return Some(p.clone());
+        }
+        if BS_ROFORMER_SW.missing(&self.models_dir).is_empty() {
+            return Some(BS_ROFORMER_SW.file(&self.models_dir, file));
+        }
+        crate::bs_roformer::find_model(&self.own_weights())
+    }
+
     /// What describes pictures: the helper, else the Qwen3-VL 8B that is Qwen-Image's text encoder (a GGUF with
     /// its mmproj).
     pub fn describer(&self) -> Option<HelperModel> {
@@ -2600,6 +2631,13 @@ pub fn status(s: &Settings) -> Vec<ComponentStatus> {
         if set.id == QWEN_TURBO.id
             && !missing.is_empty()
             && let Some(own) = find_turbo(&r.own_weights())
+        {
+            missing.clear();
+            route = format!("your own file {}", own.display());
+        }
+        if set.id == BS_ROFORMER_SW.id
+            && !missing.is_empty()
+            && let Some(own) = crate::bs_roformer::find_model(&r.own_weights())
         {
             missing.clear();
             route = format!("your own file {}", own.display());

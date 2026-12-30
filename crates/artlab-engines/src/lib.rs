@@ -5,6 +5,7 @@
 pub mod audiocpp;
 pub mod autoremesher;
 pub mod ben3;
+pub mod bs_roformer;
 pub mod catalog;
 pub mod d3v3;
 pub mod disk;

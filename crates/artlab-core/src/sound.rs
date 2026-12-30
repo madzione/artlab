@@ -221,6 +221,27 @@ impl Sound {
         self.samples.iter_mut().for_each(|s| *s *= k);
     }
 
+    /// Sum several phase-aligned tracks (e.g. separated stems) of the same sample rate and channel count.
+    /// When lengths differ by a rounding frame, keeps the shortest length.
+    pub fn mix(tracks: &[&Sound]) -> Result<Sound> {
+        let first = tracks.first().context("need at least one track to mix")?;
+        let (rate, channels) = (first.rate, first.channels);
+        let mut len = first.samples.len();
+        for t in &tracks[1..] {
+            if t.rate != rate || t.channels != channels {
+                bail!("can't mix tracks with different formats ({} Hz {} ch vs {} Hz {} ch)", rate, channels, t.rate, t.channels);
+            }
+            len = len.min(t.samples.len());
+        }
+        let mut samples = vec![0.0f32; len];
+        for t in tracks {
+            for (dst, &src) in samples.iter_mut().zip(&t.samples[..len]) {
+                *dst += src;
+            }
+        }
+        Ok(Sound { rate, channels, samples })
+    }
+
     /// Integrated loudness in LUFS after ITU-R BS.1770-4 (K-weighting, 400 ms blocks with 75 % overlap, the absolute
     /// gate at −70 LUFS and the relative one 10 LU below). None for silence or a sound shorter than one block.
     pub fn loudness(&self) -> Option<f64> {
@@ -448,5 +469,20 @@ mod tests {
         let trunc = dir.path().join("trunc.wav");
         std::fs::write(&trunc, b"RIFF\x04\x00\x00\x00WAVE").unwrap();
         assert!(Sound::read(&trunc).is_err());
+    }
+
+    #[test]
+    fn mix_sums_stems_and_rejects_mismatched_formats() {
+        let a = Sound { rate: 44_100, channels: 2, samples: vec![0.25, -0.5, 0.1, 0.2] };
+        let b = Sound { rate: 44_100, channels: 2, samples: vec![0.25, 0.25, -0.1, 0.3, 0.9, 0.9] };
+        let m = Sound::mix(&[&a, &b]).unwrap();
+        assert_eq!((m.rate, m.channels, m.samples.len()), (44_100, 2, 4));
+        assert!((m.samples[0] - 0.5).abs() < 1e-6);
+        assert!((m.samples[1] + 0.25).abs() < 1e-6);
+        assert!(m.samples[2].abs() < 1e-6);
+        assert!((m.samples[3] - 0.5).abs() < 1e-6);
+        assert!(Sound::mix(&[]).is_err());
+        let mono = Sound { rate: 44_100, channels: 1, samples: vec![0.1, 0.2] };
+        assert!(Sound::mix(&[&a, &mono]).is_err());
     }
 }

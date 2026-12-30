@@ -271,6 +271,18 @@ pub fn version(bin: &Path) -> Option<(String, bool)> {
     parse_version(&String::from_utf8_lossy(&out.stdout))
 }
 
+/// Whether `bin` has the given model family compiled in (from `--list-loaders`).
+pub fn has_loader(bin: &Path, family: &str) -> bool {
+    let Ok(out) = std::process::Command::new(bin).arg("--list-loaders").output() else {
+        return false;
+    };
+    parse_loaders(&String::from_utf8_lossy(&out.stdout)).iter().any(|f| f == family)
+}
+
+pub fn parse_loaders(text: &str) -> Vec<String> {
+    text.lines().filter_map(|l| l.split_once(':').map(|(name, _)| name.trim().to_string())).filter(|n| !n.is_empty()).collect()
+}
+
 pub fn parse_version(text: &str) -> Option<(String, bool)> {
     let mut lines = text.lines();
     let name = lines.next()?.trim().to_string();
@@ -367,6 +379,10 @@ mod tests {
         assert!(!parse_version("audio.cpp dev\nbackends: cpu\n").unwrap().1);
         assert_eq!(language_name("ja"), "Japanese");
         assert_eq!(language_name("auto"), "auto");
+        assert_eq!(
+            parse_loaders("registered_loaders=2\nace_music: gen (offline)\nbs_roformer: sep (offline)\n"),
+            vec!["ace_music".to_string(), "bs_roformer".to_string()]
+        );
     }
 
     #[test]

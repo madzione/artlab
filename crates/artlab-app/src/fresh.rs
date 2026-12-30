@@ -372,6 +372,11 @@ fn clear(studio: &mut Studio, ctx: &egui::Context, tool: &Tool, what: What) -> O
             f.start_over(what, music::GenerateForm::fresh(studio));
             put(studio, f, |s| &mut s.music.form)
         }
+        Tool::Music(MusicTool::Separate) => {
+            let mut f = studio.music.separate.clone();
+            f.start_over(what);
+            put(studio, f, |s| &mut s.music.separate)
+        }
         Tool::Music(MusicTool::Records) => return None,
         Tool::Record(Page::Songs) => {
             let mut other = music::clear_new(studio);
@@ -577,6 +582,15 @@ mod tests {
         s.video.finish.aim(&pic, 8.0);
         assert_eq!((s.video.finish.start, s.video.finish.end, s.video.finish.looped), (0.0, 8.0, false), "the whole clip again");
         s.mode = Mode::Music;
+        s.music.tool = MusicTool::Separate;
+        s.music.separate.external = Some(pic.clone());
+        s.music.separate.overlap = 2;
+        start_over(&mut s, &ctx, What::Inputs);
+        assert!(s.music.separate.external.is_none() && s.music.separate.overlap == 2);
+        undo(&mut s, &ctx);
+        assert!(s.music.separate.external.is_some());
+        start_over(&mut s, &ctx, What::Settings);
+        assert!(s.music.separate.external.is_some() && s.music.separate.overlap == artlab_pipeline::SEPARATE_OVERLAP);
         s.music.tool = MusicTool::Finish;
         s.music.finish.aim(&pic, 20.0);
         (s.music.finish.end, s.music.finish.fade_in) = (9.0, 2.0);

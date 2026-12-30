@@ -93,6 +93,19 @@ fn header(ui: &mut egui::Ui, studio: &mut Studio, a: &Asset, file: Option<&(usiz
             {
                 studio.music.tool = MusicTool::Finish;
             }
+            if studio.music.tool != MusicTool::Separate
+                && theme::icon_button(
+                    ui,
+                    icon::ARROWS_SPLIT,
+                    false,
+                    "Separate into stems: vocals, drums, bass, guitar, piano, other (BS-RoFormer-SW)",
+                )
+                .clicked()
+            {
+                studio.music.separate.external = None;
+                studio.music.separate.show_results = false;
+                studio.music.tool = MusicTool::Separate;
+            }
             if job.is_some() {
                 if theme::icon_button(
                     ui,

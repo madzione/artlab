@@ -602,6 +602,12 @@ pub enum FilePurpose {
     RecordCover(AssetId),
     /// Save the record…: the folder its own folder goes into.
     RecordFolder,
+    /// Music › Separate: an audio file on disk to separate into stems.
+    SeparateAudio,
+    /// Music studio: audio files of the person's own to bring in as music assets.
+    ImportMusic,
+    /// Music › Separate: the folder all separated stems go into (`(src, filename_without_ext)`).
+    SaveStems(Vec<(PathBuf, String)>),
     /// Video: a picture, clip or sound for a slot (start, end, reference, soundtrack).
     VideoMedia(crate::video_studio::Slot),
     /// Video studio: clips of the person's own to bring in as video assets.
@@ -1330,7 +1336,7 @@ pub fn pump_events(mut studio: ResMut<Studio>, mut viewer: ResMut<ViewerState>) 
     let mut assets_changed = false;
     let mut status_changed = false;
     for e in events {
-        let quiet = crate::image_studio::extract_event(&mut studio, &e);
+        let quiet = crate::image_studio::extract_event(&mut studio, &e) || crate::music_studio::separate_event(&mut studio, &e);
         let entry = studio.tasks.entry(e.task).or_insert_with(|| TaskView {
             label: e.label.clone(),
             asset: e.asset.clone(),

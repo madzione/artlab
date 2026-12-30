@@ -547,6 +547,9 @@ fn card(
                 // A record's page has no player for one song and its versions.
                 if studio.music.tool == crate::music_studio::MusicTool::Records {
                     studio.music.tool = crate::music_studio::MusicTool::Generate;
+                } else if studio.music.tool == crate::music_studio::MusicTool::Separate {
+                    studio.music.separate.external = None;
+                    studio.music.separate.show_results = false;
                 }
             }
             Mode::Video if a.want == Want::Film => crate::video_studio::films::show_film(studio, &a.id),
@@ -648,6 +651,14 @@ fn card(
         if a.want == Want::Video && ui.button(format!("{}  Rename…", icon::PENCIL_SIMPLE)).clicked() {
             crate::video_studio::show_video(studio, &a.id, None);
             studio.video.renaming = Some((a.id.clone(), a.name.clone()));
+            ui.close();
+        }
+        if a.want == Want::Music && ui.button(format!("{}  Separate into stems", icon::ARROWS_SPLIT)).clicked() {
+            crate::music_studio::show_music(studio, &a.id, None);
+            studio.music.separate.external = None;
+            studio.music.separate.show_results = false;
+            studio.music.tool = crate::music_studio::MusicTool::Separate;
+            crate::image_studio::set_mode(studio, Mode::Music);
             ui.close();
         }
         if a.want == Want::Music && ui.button(format!("{}  Rename…", icon::PENCIL_SIMPLE)).clicked() {

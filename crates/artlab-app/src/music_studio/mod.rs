@@ -11,6 +11,7 @@ mod player;
 mod record_page;
 mod records;
 mod save_record;
+mod separate;
 mod stage;
 mod track_list;
 pub mod wave;
@@ -36,6 +37,8 @@ pub(crate) use records::{
     record_of, show_record, single_from,
 };
 pub(crate) use save_record::{finished as record_saved, folder_picked, open as save_record, window as save_window};
+pub use separate::{SeparateForm, Separated};
+pub(crate) use separate::{event as separate_event, files_picked as separate_files_picked};
 
 use crate::image_studio::GalleryTab;
 use crate::state::{Mode, Studio};
@@ -49,16 +52,18 @@ pub enum MusicTool {
     #[default]
     Generate,
     Records,
+    Separate,
     Finish,
 }
 
 impl MusicTool {
-    pub const ALL: [MusicTool; 3] = [Self::Generate, Self::Records, Self::Finish];
+    pub const ALL: [MusicTool; 4] = [Self::Generate, Self::Records, Self::Separate, Self::Finish];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Generate => "Generate",
             Self::Records => "Records",
+            Self::Separate => "Separate",
             Self::Finish => "Finish",
         }
     }
@@ -71,6 +76,7 @@ impl MusicTool {
         match self {
             Self::Generate => icon::SPARKLE,
             Self::Records => icon::VINYL_RECORD,
+            Self::Separate => icon::ARROWS_SPLIT,
             Self::Finish => icon::SCISSORS,
         }
     }
@@ -79,6 +85,7 @@ impl MusicTool {
         match self {
             Self::Generate => "Music from a description, instrumental or with lyrics",
             Self::Records => "Singles, EPs and albums: one artist style, a cover, and the songs in order",
+            Self::Separate => "Split a song or audio file into vocals, drums, bass, guitar, piano and other",
             Self::Finish => "Trim, loop without a seam, fade, even loudness, save",
         }
     }
@@ -87,6 +94,10 @@ impl MusicTool {
 pub struct MusicState {
     pub tool: MusicTool,
     pub form: GenerateForm,
+    pub separate: SeparateForm,
+    pub separated: Option<Separated>,
+    /// Separation tasks queued in this session (forgotten on hide, so late events stay quiet).
+    pub separate_tasks: Vec<TaskId>,
     pub finish: FinishForm,
     pub records: RecordsState,
     /// The music asset in the player, and the version shown (None: its current one).
@@ -108,6 +119,9 @@ impl MusicState {
         Self {
             tool: MusicTool::Generate,
             form: GenerateForm::default(),
+            separate: SeparateForm::default(),
+            separated: None,
+            separate_tasks: Vec::new(),
             finish: FinishForm::default(),
             records: RecordsState::new(),
             shown: None,
@@ -231,6 +245,7 @@ pub(crate) fn show(root: &mut egui::Ui, studio: &mut Studio, viewer: &mut Viewer
     {
         MusicTool::Generate => generate::panel(ui, studio, ctx),
         MusicTool::Records => records::panel(ui, studio, ctx),
+        MusicTool::Separate => separate::panel(ui, studio, ctx),
         MusicTool::Finish => finish::panel(ui, studio, ctx),
     });
     let right = egui::Frame::new().fill(*BG).inner_margin(Margin { left: 8, right: 8, top: 8, bottom: 8 });
@@ -240,19 +255,42 @@ pub(crate) fn show(root: &mut egui::Ui, studio: &mut Studio, viewer: &mut Viewer
     let central = root.available_rect_before_wrap();
     root.scope_builder(egui::UiBuilder::new().max_rect(central), |ui| {
         ui.painter().rect_filled(central, 0, *BG);
-        if studio.music.tool == MusicTool::Records {
-            record_page::show(ui, studio, ctx, central);
-        } else {
-            stage::show(ui, studio, ctx, central);
+        match studio.music.tool {
+            MusicTool::Records => record_page::show(ui, studio, ctx, central),
+            MusicTool::Separate => separate::stage(ui, studio, ctx, central),
+            _ => stage::show(ui, studio, ctx, central),
         }
     });
+    // Drop audio files onto the Music studio to bring them into the Gallery (or directly into Separate).
+    let dropped = crate::ui::dropped(ctx, "Drop audio to bring it into the Music studio");
+    if !dropped.is_empty() {
+        let mut audio = Vec::new();
+        for f in dropped {
+            let ok = f
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| artlab_pipeline::AUDIO_EXTS.contains(&e.to_ascii_lowercase().as_str()));
+            if ok {
+                audio.push(f);
+            } else {
+                studio.toast(format!("Not a supported audio file: {}", f.display()), true);
+            }
+        }
+        if !audio.is_empty() {
+            separate::import_files(studio, &audio);
+        }
+    }
     // Space plays and pauses, unless a text box has the keys.
     let typing = ctx.memory(|m| m.focused().is_some());
     if !typing && ctx.input(|i| i.key_pressed(egui::Key::Space)) {
-        if studio.music.tool == MusicTool::Records {
-            record_page::space(studio);
-        } else if let Some((_, Some((_, file)))) = shown(studio) {
-            studio.music.player.toggle(&file);
+        match studio.music.tool {
+            MusicTool::Records => record_page::space(studio),
+            MusicTool::Separate => separate::space(studio),
+            _ => {
+                if let Some((_, Some((_, file)))) = shown(studio) {
+                    studio.music.player.toggle(&file);
+                }
+            }
         }
     }
     if studio.music.player.state().playing {
@@ -308,6 +346,28 @@ pub(crate) fn summary(s: &serde_json::Value) -> String {
             parts.push(format!("Finish from {}", s["from"].as_str().unwrap_or("?")));
             if let Some(d) = s["done"].as_str().filter(|d| !d.is_empty()) {
                 parts.push(d.to_string());
+            }
+        }
+        Some("separate") => {
+            let stem = s["stem_label"].as_str().or_else(|| s["stem"].as_str()).unwrap_or("Stem");
+            parts.push(format!("Separate · {stem}"));
+            if let Some(from) = s["from"].as_str().filter(|f| !f.is_empty()) {
+                parts.push(format!("from {}", truncate(from, 28)));
+            }
+        }
+        Some("mix") => {
+            parts.push("Mix".into());
+            if let Some(arr) = s["stems"].as_array() {
+                let names: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
+                if !names.is_empty() {
+                    parts.push(names.join(" + "));
+                }
+            }
+        }
+        Some("import") => {
+            parts.push("Imported".into());
+            if let Some(f) = s["from_file"].as_str().filter(|f| !f.is_empty()) {
+                parts.push(truncate(f, 28));
             }
         }
         _ => {

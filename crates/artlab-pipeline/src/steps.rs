@@ -63,6 +63,7 @@ pub mod lato;
 pub mod music;
 pub mod records;
 pub mod seen;
+pub mod separate;
 mod sheet;
 pub mod video;
 pub mod video_edit;
