@@ -173,7 +173,7 @@ pub(crate) fn window(ctx: &egui::Context, studio: &mut Studio) {
                 }
                 theme::card().show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    let inc = if active_audio.is_empty() { "Embedded shot audio only".into() } else { active_audio.join(", ") };
+                    let inc = if active_audio.is_empty() { "None (silent render)".into() } else { active_audio.join(", ") };
                     ui.label(RichText::new(format!("Included: {inc}")).size(11.5).color(*TEXT2));
                     if !muted_audio.is_empty() {
                         ui.label(theme::weak(format!("Muted: {}", muted_audio.join(", "))));

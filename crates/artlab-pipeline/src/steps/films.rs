@@ -353,7 +353,7 @@ pub async fn render(lib: &Library, film_id: &str, spec: &RenderFilm, on: On<'_>,
                 continue;
             }
             let p_clone = path.clone();
-            let has_sound = tokio::task::spawn_blocking(move || ffmpeg::probe(&p_clone).ok().is_some_and(|p| p.has_sound)).await?;
+            let has_sound = tokio::task::spawn_blocking(move || ffmpeg::has_audio(&p_clone)).await?;
             if !has_sound {
                 continue;
             }
@@ -567,5 +567,85 @@ mod tests {
         assert!(export.is_file());
         let updated = lib.load(&film.id).unwrap();
         assert!(updated.current(Step::Video).is_some(), "saved rendered cut as Step::Video version");
+    }
+
+    #[tokio::test]
+    async fn renders_music_track_when_clip_audio_is_muted() {
+        if !ffmpeg::available() {
+            eprintln!("skipping pipeline film music-track test: ffmpeg not available");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::new(dir.path());
+        let clip_a = dir.path().join("a.mp4");
+        let music_wav = dir.path().join("music.wav");
+        let mk = |args: &[&str], out: &Path| {
+            let st = std::process::Command::new(ffmpeg::program("ffmpeg"))
+                .args(["-hide_banner", "-loglevel", "error", "-y"])
+                .args(args)
+                .arg(out)
+                .status()
+                .unwrap();
+            assert!(st.success());
+        };
+        mk(
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=24:duration=2",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=2:sample_rate=48000",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+            ],
+            &clip_a,
+        );
+        mk(&["-f", "lavfi", "-i", "sine=frequency=220:duration=2:sample_rate=48000", "-ac", "2"], &music_wav);
+        assert!(ffmpeg::has_audio(&music_wav));
+
+        let mut info = FilmInfo::default();
+        let s1 = info.add_planned_shot(ShotGenMode::Text, Some("Shot 1"), "Test", 2.0);
+        info.clips.iter_mut().find(|c| c.id == s1).unwrap().file = Some(clip_a);
+        info.ensure_clip_audio(&s1);
+        // Mute the clip audio track (A1), leaving only the audio-only WAV music track (A3) active.
+        info.tracks.iter_mut().find(|t| t.id == "a1").unwrap().muted = true;
+        let mid = info.next_id("c");
+        info.clips.push(FilmClip {
+            id: mid,
+            track_id: "a3".into(),
+            kind: ClipKind::Music,
+            name: "Score".into(),
+            start: 0.0,
+            duration: 2.0,
+            file: Some(music_wav),
+            volume: 0.55,
+            ..Default::default()
+        });
+        let film = lib.create_film("Music Only Mix", info).unwrap();
+
+        let export = dir.path().join("music-only.mp4");
+        let spec = RenderFilm {
+            output: Some(export.clone()),
+            keep_in_gallery: true,
+            short: 180,
+            codec: FilmCodec::Mp4H264,
+            quality: FilmQuality::Draft,
+            loudness: Some(-14.0),
+        };
+        let cancel = CancellationToken::new();
+        let mut on = |_: Progress| {};
+        render(&lib, &film.id, &spec, &mut on, &cancel).await.unwrap();
+
+        let probed = ffmpeg::probe(&export).unwrap();
+        assert!(probed.has_sound, "rendered output must keep the music track when clip audio is muted");
+        let lufs = ffmpeg::loudness(&export).expect("music track should produce measurable loudness");
+        assert!(lufs > -40.0, "expected audible music track, got {lufs:.1} LUFS");
     }
 }

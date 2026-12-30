@@ -1431,6 +1431,16 @@ pub mod ffmpeg {
         Ok(serde_json::from_slice(&out.stdout)?)
     }
 
+    /// Whether `src` (an audio-only file or a video container) carries at least one audio stream.
+    pub fn has_audio(src: &Path) -> bool {
+        probe_json(src).ok().is_some_and(|v| json_has_audio(&v))
+    }
+
+    /// Whether an `ffprobe` JSON object lists at least one audio stream.
+    pub fn json_has_audio(v: &serde_json::Value) -> bool {
+        v["streams"].as_array().is_some_and(|s| s.iter().any(|s| s["codec_type"] == "audio"))
+    }
+
     /// How long a sound file, or a video's sound, plays.
     pub fn sound_seconds(src: &Path) -> Result<f64> {
         let v = probe_json(src)?;
@@ -1981,5 +1991,20 @@ mod tests {
         let p = ffmpeg::parse_probe(&v).unwrap();
         assert_eq!((p.width, p.height, p.frames, p.has_sound), (864, 480, 124, true));
         assert!((p.seconds - 5.1667).abs() < 1e-3 && (p.fps - 24.0).abs() < 1e-9);
+        assert!(ffmpeg::json_has_audio(&v));
+
+        // Audio-only files (e.g. WAV/MP3 music tracks) have no video stream: parse_probe fails, json_has_audio succeeds.
+        let audio_only = serde_json::json!({
+            "streams": [{"codec_type": "audio", "sample_rate": "48000"}],
+            "format": {"duration": "12.0"}
+        });
+        assert!(ffmpeg::parse_probe(&audio_only).is_err());
+        assert!(ffmpeg::json_has_audio(&audio_only));
+
+        let silent_video = serde_json::json!({
+            "streams": [{"codec_type": "video", "width": 320, "height": 180}],
+            "format": {"duration": "2.0"}
+        });
+        assert!(!ffmpeg::json_has_audio(&silent_video));
     }
 }
