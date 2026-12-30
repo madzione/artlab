@@ -21,7 +21,7 @@ pub fn media_step(want: Want) -> Option<Step> {
         Want::Picture => Some(Step::Picture),
         Want::Music => Some(Step::Music),
         Want::Video => Some(Step::Video),
-        Want::Prop | Want::Props | Want::Character | Want::Record => None,
+        Want::Prop | Want::Props | Want::Character | Want::Record | Want::Film => None,
     }
 }
 

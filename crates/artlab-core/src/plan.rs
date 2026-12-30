@@ -34,12 +34,15 @@ pub enum Want {
     /// A record of the Music studio (docs/music-studio.md#records): a single, an EP or an album. Its covers are Picture versions; the songs
     /// are music assets of their own.
     Record,
+    /// A film of the Video studio (docs/video-studio.md#films): a multi-shot film with shared look, pinned references,
+    /// multiple video/audio tracks, and rendered cuts as Video versions.
+    Film,
 }
 
 impl Want {
-    /// Whether the 3D studio works with it (music, videos and records have studios of their own).
+    /// Whether the 3D studio works with it (music, videos, records and films have studios of their own).
     pub fn in_3d(self) -> bool {
-        !matches!(self, Want::Music | Want::Video | Want::Record)
+        !matches!(self, Want::Music | Want::Video | Want::Record | Want::Film)
     }
 
     /// Assets whose pictures the Image studio adds to: pictures of their own, and a record's covers.
@@ -59,6 +62,7 @@ impl Want {
             Want::Music => "Music",
             Want::Video => "Video",
             Want::Record => "Record",
+            Want::Film => "Film",
         }
     }
 
@@ -71,6 +75,7 @@ impl Want {
             Want::Music => "A piece of music, with or without singing.",
             Want::Video => "A clip with sound.",
             Want::Record => "A single, an EP or an album with a cover.",
+            Want::Film => "A multi-shot film with shared look, references, multiple tracks and rendered video.",
         }
     }
 
@@ -80,7 +85,7 @@ impl Want {
             Want::Character => "character",
             Want::Prop => "prop",
             Want::Props => "set",
-            Want::Picture | Want::Music | Want::Video | Want::Record => "picture",
+            Want::Picture | Want::Music | Want::Video | Want::Record | Want::Film => "picture",
         }
     }
 }
@@ -196,13 +201,13 @@ pub fn plan_for(have: Have, want: Want) -> Vec<Step> {
 /// The same, with a back view (and sides) drawn for the 3D model when `four_views` is on. A prop sheet has no back of its own.
 pub fn plan_with(have: Have, want: Want, four_views: bool) -> Vec<Step> {
     let wanted = |step: Step| match step {
-        Step::Picture => have == Have::Idea && !matches!(want, Want::Music | Want::Video),
+        Step::Picture => have == Have::Idea && !matches!(want, Want::Music | Want::Video | Want::Film),
         Step::Cutout | Step::Model | Step::GameReady => matches!(want, Want::Prop | Want::Props | Want::Character),
         Step::Back => four_views && matches!(want, Want::Prop | Want::Character),
         Step::Split => want == Want::Props,
         Step::Rig | Step::Animate => want == Want::Character,
         Step::Music => want == Want::Music,
-        Step::Video => want == Want::Video,
+        Step::Video => matches!(want, Want::Video | Want::Film),
         // Only made when asked for by name.
         Step::Finished => false,
     };
@@ -212,7 +217,7 @@ pub fn plan_with(have: Have, want: Want, four_views: bool) -> Vec<Step> {
 /// Why Create doesn't make `want` from `have`, or None when it does.
 pub fn not_allowed(have: Have, want: Want) -> Option<&'static str> {
     Some(match want {
-        Want::Video => "The Video studio makes videos.",
+        Want::Video | Want::Film => "The Video studio makes videos and films.",
         Want::Record => "The Music studio keeps the records.",
         Want::Music if have == Have::Picture => "Music is made from words, in the Music studio.",
         Want::Picture if have == Have::Picture => "The picture is there already. Pick what to make from it.",

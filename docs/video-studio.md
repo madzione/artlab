@@ -1,6 +1,6 @@
 # Video studio
 
-Clips with picture and sound by **MiniMax H3**, an open model that draws both together: speech, effects and music. Five tools:
+Clips with picture and sound by **MiniMax H3**, an open model that draws both together: speech, effects and music. Six tools:
 
 | Tool | Does | Command line |
 |---|---|---|
@@ -8,6 +8,7 @@ Clips with picture and sound by **MiniMax H3**, an open model that draws both to
 | **References** | a clip with people, places, clips or voices you give it | `video refs "@1 walks into @2" --ref a.png --ref song.wav` |
 | **Edit** | changes something in a clip and keeps the rest | `video edit <clip> "…"` |
 | **Extend** | goes on where a clip ends | `video extend <clip> "…"` |
+| **Films** | cohesive multi-shot films with shared look, `@cast`, multiple tracks and final render | `film new\|list\|show\|add-shot\|pin-ref\|generate\|render` |
 | **Finish** | upscale, trim, loop, sound, save | `video upscale`, `finish`, `save` |
 
 Clips have 24 frames a second. The short side is 480 (*Draft*) or 768 pixels (*Full size*), which is the size H3 was trained at.
@@ -76,6 +77,15 @@ The clip's last frame becomes the start picture, and the words say that the same
 join would break.
 
 sd.cpp's own way, carrying the last frames as latents, made H3 cut to a new shot in all six tests.
+
+## Films
+
+A film brings many generated clips together into one longer, cohesive video (`film new|list|show|add-shot|pin-ref|add-track|add-clip|generate|render`).
+
+- **Film look & cast.** One shared visual look is joined onto every shot's wording, and pictures, clips or voices pinned under `@references` stay one click away across the whole film.
+- **Per-shot generation controls.** Each shot on `V1` chooses how it is generated: **Text only**, **Start / End frame** (anchoring directly to the previous shot's last frame, the next shot's first frame, or a Gallery still), **With `@references`** (using the film's pinned `@cast` or `@prev_shot`), or **Continue shot** (a seamless single-take extension from the previous shot's final frame). Queued planned shots extract chained anchor frames as each preceding shot finishes. Every take of a shot stays selectable in place.
+- **Multiple video and audio tracks with grouping.** `V1` holds the main story shots with clickable cut/crossfade/fade joins; `V2` (and additional `+ Video` tracks) holds cutaways and titles; `A1–A3` (and additional `+ Audio` tracks) holds clip audio, ambience/SFX and Music studio scores with full-length real audio waveforms, source-end indicators and magnetic end-snapping when trimming or resizing, per-track visibility, Mute, Solo, Lock and volume faders, plus per-clip gain, fades, pan and auto-ducking. Tracks can be organized into named track groups (with shared Mute/Hide and Lock controls), and clips across tracks can be grouped or ungrouped (`Ctrl+G` / `Ctrl+Shift+G`). Video clips with sound automatically place their audio line on an audio track grouped with the video clip so they move, trim and delete together until ungrouped for independent J/L-cuts.
+- **Render final video.** FFmpeg composites all visible video tracks and mixes active audio tracks (with optional LUFS loudness normalization) to MP4 (H.264 / H.265) or WebM (VP9), optionally keeping each rendered cut as a version on the film asset.
 
 ## Finish
 

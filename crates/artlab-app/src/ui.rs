@@ -626,6 +626,23 @@ pub(crate) fn pick_file(studio: &mut Studio, purpose: FilePurpose) {
                     rfd::FileDialog::new().set_file_name(name).add_filter(f.0, f.1).save_file().into_iter().collect()
                 }
             }
+            FilePurpose::FilmRenderOut { name, codec } => {
+                let (lbl, exts): (&str, &[&str]) = match codec {
+                    artlab_pipeline::FilmCodec::WebmVp9 => ("WebM video", &["webm"]),
+                    _ => ("MP4 video", &["mp4"]),
+                };
+                rfd::FileDialog::new().set_file_name(name).add_filter(lbl, exts).save_file().into_iter().collect()
+            }
+            FilePurpose::FilmFrame { .. } => {
+                rfd::FileDialog::new().add_filter("Pictures", &["png", "jpg", "jpeg", "webp"]).pick_file().into_iter().collect()
+            }
+            FilePurpose::FilmRef => rfd::FileDialog::new()
+                .add_filter(
+                    "Pictures, clips and sounds",
+                    &["png", "jpg", "jpeg", "webp", "mp4", "webm", "mov", "mkv", "wav", "flac", "mp3", "ogg"],
+                )
+                .pick_files()
+                .unwrap_or_default(),
             FilePurpose::Export(src) => {
                 let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "model.glb".into());
                 rfd::FileDialog::new().set_file_name(name).add_filter("glTF binary", &["glb"]).save_file().into_iter().collect()
@@ -676,6 +693,9 @@ fn poll_file_pick(studio: &mut Studio, viewer: &mut ViewerState) {
                     | FilePurpose::DescribeVideo
                     | FilePurpose::VideoLora
                     | FilePurpose::VideoSave { .. }
+                    | FilePurpose::FilmRenderOut { .. }
+                    | FilePurpose::FilmFrame { .. }
+                    | FilePurpose::FilmRef
             ) {
                 crate::video_studio::files_picked(studio, &purpose, files);
                 return;
@@ -720,7 +740,10 @@ fn poll_file_pick(studio: &mut Studio, viewer: &mut ViewerState) {
                 | FilePurpose::RecordCover(_)
                 | FilePurpose::RecordFolder
                 | FilePurpose::VideoLora
-                | FilePurpose::VideoSave { .. } => {}
+                | FilePurpose::VideoSave { .. }
+                | FilePurpose::FilmRenderOut { .. }
+                | FilePurpose::FilmFrame { .. }
+                | FilePurpose::FilmRef => {}
                 FilePurpose::Setup(_) => {}
                 FilePurpose::Export(src) => match std::fs::copy(&src, &path) {
                     Ok(_) => studio.toast(format!("Saved a copy as {}", path.display()), false),
@@ -1097,6 +1120,8 @@ fn delete_window(ctx: &egui::Context, studio: &mut Studio, viewer: &mut ViewerSt
             ));
         } else if studio.assets.iter().any(|a| a.id == ask.asset && a.want == artlab_core::plan::Want::Record) && ask.version.is_none() {
             ui.label(theme::dim("The record and its covers go; its songs stay in the Gallery. You can restore it from the desktop trash."));
+        } else if studio.assets.iter().any(|a| a.id == ask.asset && a.want == artlab_core::plan::Want::Film) && ask.version.is_none() {
+            ui.label(theme::dim("The film and its rendered cuts go; its video shots and music stay in the Gallery. You can restore it from the desktop trash."));
         } else if ask.version.is_none() {
             ui.label(theme::dim("Every picture, model and version of it goes. You can restore it from the desktop trash."));
         } else {

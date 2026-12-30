@@ -57,6 +57,7 @@ pub use skins::SKINS as SKINS_DIR_NAME;
 pub use skins::run as run_skin;
 pub use skins::{Skin, SkinJob, SkinRecord, SkinStage, draft_path, skin_base, skin_name, skins_of, write_variants};
 pub use straighten::{straighten, straighten_guess, straightened_from};
+pub mod films;
 pub mod image_studio;
 pub mod lato;
 pub mod music;

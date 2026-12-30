@@ -1,6 +1,7 @@
 //! `artlab`: the studio (no arguments) or the same steps from the command line.
 
 mod cli;
+mod film_cli;
 mod record_cli;
 
 use clap::Parser;

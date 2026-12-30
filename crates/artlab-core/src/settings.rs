@@ -469,6 +469,15 @@ pub fn music_dir() -> PathBuf {
         .unwrap_or_default()
 }
 
+/// The person's videos folder, as the desktop has it.
+pub fn videos_dir() -> PathBuf {
+    let dirs = directories::UserDirs::new();
+    dirs.as_ref()
+        .and_then(|u| u.video_dir().map(Path::to_path_buf))
+        .or_else(|| dirs.as_ref().map(|u| u.home_dir().join("Videos")))
+        .unwrap_or_default()
+}
+
 fn dirs() -> Option<directories::ProjectDirs> {
     directories::ProjectDirs::from("", "", "artlab")
 }

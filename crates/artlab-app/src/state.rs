@@ -610,6 +610,12 @@ pub enum FilePurpose {
     VideoLora,
     /// Video › Finish: save version `index` of `asset` as `kind`, `name` suggested.
     VideoSave { asset: AssetId, index: usize, kind: crate::video_studio::SaveKind, name: String },
+    /// Video › Films: choose output file for rendering the final film video.
+    FilmRenderOut { name: String, codec: artlab_pipeline::FilmCodec },
+    /// Video › Films: pick a Start or End frame picture for a shot from disk.
+    FilmFrame { clip_id: String, start: bool },
+    /// Video › Films: pin a picture, video or sound reference from disk into `@cast`.
+    FilmRef,
     /// Setup: a model file, a folder or an engine of the person's own.
     Setup(crate::setup::Pick),
 }
@@ -652,9 +658,18 @@ pub(crate) fn follow_recipes(studio: &mut Studio, before: Option<&[artlab_core::
 impl Studio {
     /// `hidden`: start with hidden assets shown (`artlab --hidden`, or `ARTLAB_HIDDEN=1` for screenshots).
     pub fn new(hidden: bool) -> anyhow::Result<Self> {
+        Self::new_with(Settings::default_path(), hidden)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(settings_path: PathBuf) -> anyhow::Result<Self> {
+        Self::new_with(settings_path, false)
+    }
+
+    fn new_with(settings_path: PathBuf, hidden: bool) -> anyhow::Result<Self> {
         let hidden = hidden || std::env::var_os("ARTLAB_HIDDEN").is_some();
         let (tx, rx) = mpsc::channel();
-        let runner = Runner::new(Settings::default_path(), move |e| {
+        let runner = Runner::new(settings_path, move |e| {
             tx.send(e).ok();
         })?;
         // Encrypted ones are shown once the password is given.
@@ -972,16 +987,22 @@ impl Studio {
                 s.video.tool = t;
             }
             if let Ok(id) = std::env::var("ARTLAB_SELECT")
-                && s.assets.iter().any(|a| a.id == id && a.want == Want::Video)
+                && let Some(want) = s.assets.iter().find(|a| a.id == id).map(|a| a.want)
             {
-                s.video.shown = Some((id, None));
+                match want {
+                    Want::Video => s.video.shown = Some((id, None)),
+                    Want::Film => crate::video_studio::films::show_film(&mut s, &id),
+                    _ => {}
+                }
             }
             if matches!(std::env::var("ARTLAB_OPEN").as_deref(), Ok("versions" | "history")) {
                 s.video.tab = crate::image_studio::GalleryTab::Versions;
             }
             s.video.demo_play = std::env::var_os("ARTLAB_PLAY").is_some();
             if let Some(v) = std::env::var("ARTLAB_VOLUME").ok().and_then(|v| v.parse::<f32>().ok()) {
-                s.video.play.set_volume(v.clamp(0.0, 1.0));
+                let v = v.clamp(0.0, 1.0);
+                s.video.play.set_volume(v);
+                s.video.films.set_volume(v);
             }
         }
         // `ARTLAB_NEW_VERSION=1` picks New version in Generate (Image, Music, Video): the form fills from the

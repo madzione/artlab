@@ -8,6 +8,7 @@ pub mod ben3;
 pub mod catalog;
 pub mod d3v3;
 pub mod disk;
+pub mod film;
 pub mod gguf;
 pub mod hi3d;
 pub mod install;

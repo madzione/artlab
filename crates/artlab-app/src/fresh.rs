@@ -75,7 +75,8 @@ fn tool(studio: &Studio) -> Option<Tool> {
             page => Tool::Record(page),
         },
         Mode::Music => Tool::Music(studio.music.tool),
-        // References and Generate are one form.
+        // References and Generate are one form. A saved film isn't an input to clear.
+        Mode::Video if studio.video.tool == VideoPanel::Films => return None,
         Mode::Video if studio.video.tool == VideoPanel::References => Tool::Video(VideoPanel::Generate),
         Mode::Video => Tool::Video(studio.video.tool),
         Mode::ThreeD => match studio.workspace {
@@ -393,6 +394,7 @@ fn clear(studio: &mut Studio, ctx: &egui::Context, tool: &Tool, what: What) -> O
         }
         // Both Finish forms take the whole piece again when they see it isn't theirs.
         Tool::Music(MusicTool::Finish) => put(studio, Default::default(), |s| &mut s.music.finish),
+        Tool::Video(VideoPanel::Films) => return None,
         Tool::Video(VideoPanel::Finish) => put(studio, Default::default(), |s| &mut s.video.finish),
         Tool::Video(VideoPanel::Generate | VideoPanel::References) => {
             let mut other = studio.video.form.clone();
