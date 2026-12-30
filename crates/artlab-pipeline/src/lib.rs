@@ -42,7 +42,7 @@ pub use steps::image_studio::{self, ImageJob, ImageTool, SketchFollow, Studio, T
 pub use steps::music::{self, FinishMusic, MusicJob};
 pub use steps::records::{self, FileKind, Level, SaveRecord};
 pub use steps::seen::Made;
-pub use steps::separate::{self, AUDIO_EXTS, SEPARATING, SeparateJob, SeparatedStem};
+pub use steps::separate::{self, AUDIO_EXTS, SEPARATING, SeparateJob, SeparatedOutput, SeparatedStem};
 pub use steps::timing::Subject;
 pub use steps::video::{self, Line as VideoLine, RefKind, VideoJob, VideoTool};
 pub use steps::video_edit;
@@ -1177,8 +1177,8 @@ impl Runner {
         steps::music::finish(&self.library(), asset, index, f).map(|(a, _)| a)
     }
 
-    /// Separate audio into stems with BS-RoFormer-SW on the GPU queue (docs/music-studio.md#separate). Every stem
-    /// created is told as `StepDone(Step::Music)` with its asset id.
+    /// Separate audio into stems with BS-RoFormer-SW on the GPU queue (docs/music-studio.md#separate). Stems are
+    /// saved as part of the song version (`<unit>-stems/`), and `StepDone(Step::Music)` is emitted for the song.
     pub fn separate(&self, job: SeparateJob) -> Result<TaskId> {
         if !job.has_outputs() {
             bail!("Pick at least one stem to keep.");
@@ -1187,10 +1187,11 @@ impl Runner {
             bail!("Source audio not found: {}", job.source.display());
         }
         let id = self.new_id();
+        let asset = job.source_asset.clone();
         self.shared.begin(id, format!("{job:?}"));
-        self.shared.emit(id, SEPARATING, None, None, EventKind::Queued);
+        self.shared.emit(id, SEPARATING, asset.as_deref(), None, EventKind::Queued);
         let hide = self.shared.hide_new.load(Ordering::Relaxed);
-        self.enqueue_gpu(id, SEPARATING, None, None, GpuTask::Separate { id, job: Box::new(job), hide })?;
+        self.enqueue_gpu(id, SEPARATING, asset.as_deref(), None, GpuTask::Separate { id, job: Box::new(job), hide })?;
         Ok(id)
     }
 
@@ -1638,21 +1639,22 @@ async fn run_find(s: &Shared, id: TaskId, job: &FindJob) {
 async fn run_separate(s: &Shared, id: TaskId, job: &SeparateJob, hide: bool) {
     let cancel = s.token(id);
     let lib = s.library_for(id).hiding(hide);
-    s.emit(id, SEPARATING, None, None, EventKind::Started);
+    let src_asset = job.source_asset.as_deref();
+    s.emit(id, SEPARATING, src_asset, None, EventKind::Started);
     let settings = s.settings();
     let r = artlab_engines::catalog::Resolved::new(&settings);
     let work = steps::timing::separate(&settings, &r, job);
     let expect = s.estimate(&work).seconds;
-    let mut on = |p: Progress| s.emit(id, SEPARATING, None, None, EventKind::Progress(p));
+    let mut on = |p: Progress| s.emit(id, SEPARATING, src_asset, None, EventKind::Progress(p));
     let mut made = |a: &AssetId| s.emit(id, SEPARATING, Some(a), Some(Step::Music), EventKind::StepDone(Step::Music));
     let started = std::time::Instant::now();
     match steps::separate::run(&r, &settings, &lib, job, expect, &mut on, &mut made, &cancel).await {
-        Ok(_) => {
+        Ok(out) => {
             s.took(work, started.elapsed().as_secs_f64());
-            s.emit(id, SEPARATING, None, None, EventKind::Finished);
+            s.emit(id, SEPARATING, Some(&out.asset), Some(Step::Music), EventKind::Finished);
         }
-        Err(e) if e.downcast_ref::<Cancelled>().is_some() => s.emit(id, SEPARATING, None, None, EventKind::Cancelled),
-        Err(e) => s.emit(id, SEPARATING, None, None, EventKind::Failed(format!("{e:#}"))),
+        Err(e) if e.downcast_ref::<Cancelled>().is_some() => s.emit(id, SEPARATING, src_asset, None, EventKind::Cancelled),
+        Err(e) => s.emit(id, SEPARATING, src_asset, None, EventKind::Failed(format!("{e:#}"))),
     }
     s.forget(id);
 }

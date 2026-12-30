@@ -359,6 +359,8 @@ pub struct DeleteAsk {
     pub used_by: Vec<String>,
     /// One of the Library's own moves (its id) instead of anything of `asset`.
     pub own_move: Option<String>,
+    /// One separated stem of `asset`: `(version_unit, stem_key)`.
+    pub stem: Option<(String, String)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1067,7 +1069,8 @@ impl Studio {
                         .map(|(st, k)| format!("{} v{}", st.label(), a.step(st).map_or(k + 1, |r| r.number(k))))
                         .collect();
                     let what = format!("3D model v{}", a.step(Step::Model).map_or(i + 1, |r| r.number(i)));
-                    s.delete_ask = Some(DeleteAsk { asset: a.id.clone(), version: Some((Step::Model, i)), what, used_by, own_move: None });
+                    s.delete_ask =
+                        Some(DeleteAsk { asset: a.id.clone(), version: Some((Step::Model, i)), what, used_by, own_move: None, stem: None });
                 }
             }
             Ok("fix") => {

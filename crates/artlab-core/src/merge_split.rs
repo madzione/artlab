@@ -14,6 +14,7 @@ use chrono::Local;
 use crate::library::{ASSET_FILE, Asset, AssetId, Library, StepRecord, StepState, version_number, version_unit};
 use crate::plan::{Step, Want};
 use crate::provenance::Record;
+use crate::stems::{StemEntry, VersionStems, stem_rel_path};
 
 /// The single versioned step of a mergeable/splittable media asset (`Picture`, `Music`, `Video`).
 pub fn media_step(want: Want) -> Option<Step> {
@@ -132,6 +133,9 @@ struct CopiedVersion {
     new_unit: String,
     old_num: usize,
     new_num: usize,
+    dst_asset_id: AssetId,
+    /// Separated stems copied with this version (paths already rewritten to `new_unit`).
+    stems: Option<VersionStems>,
     /// Original files in the source asset (deleted only after destination + source records are saved).
     src_files: Vec<PathBuf>,
 }
@@ -182,6 +186,15 @@ fn copy_version(
     });
     dst_rec.versions.push(new_rel.clone());
 
+    let stems = src_asset.stems.get(&old_unit).filter(|s| !s.stems.is_empty()).map(|vs| VersionStems {
+        overlap: vs.overlap,
+        stems: vs
+            .stems
+            .iter()
+            .map(|e| StemEntry { key: e.key.clone(), label: e.label.clone(), file: stem_rel_path(&new_unit, &e.key) })
+            .collect(),
+    });
+
     Ok(CopiedVersion {
         old_abs: lib.abs(src_asset, old_rel),
         new_abs: lib.abs(dst_asset, &new_rel),
@@ -190,6 +203,8 @@ fn copy_version(
         new_unit,
         old_num,
         new_num,
+        dst_asset_id: dst_asset.id.clone(),
+        stems,
         src_files,
     })
 }
@@ -261,6 +276,26 @@ fn rewrite_provenance(copied: &[CopiedVersion]) -> Result<()> {
             }
         }
         rec.write()?;
+    }
+    // Rewrite provenance records inside any copied `<new_unit>-stems/` folders.
+    for c in copied {
+        let Some(vs) = &c.stems else { continue };
+        let Some(dst_dir) = c.new_abs.parent() else { continue };
+        for entry in &vs.stems {
+            let stem_abs = dst_dir.join(&entry.file);
+            let Some(mut rec) = Record::read(&stem_abs) else { continue };
+            rec.output.path = stem_abs.clone();
+            for inp in &mut rec.inputs {
+                if let Some(&mapped) = path_map.get(inp.path.as_path()) {
+                    inp.path = mapped.to_path_buf();
+                }
+            }
+            if let Some(obj) = rec.settings.as_object_mut() {
+                obj.insert("from_asset".into(), serde_json::Value::String(c.dst_asset_id.clone()));
+                obj.insert("from_version".into(), serde_json::Value::String(format!("v{}", c.new_num)));
+            }
+            rec.write()?;
+        }
     }
     Ok(())
 }
@@ -379,6 +414,7 @@ impl Library {
         let mut working_target = target.clone();
         let mut created_paths = Vec::new();
         let mut all_added_rels: Vec<PathBuf> = Vec::new();
+        let mut all_added_stems: Vec<(String, VersionStems)> = Vec::new();
         let mut moved_versions = 0usize;
 
         let copy_res: Result<()> = (|| {
@@ -388,6 +424,9 @@ impl Library {
                 for idx in 0..n {
                     let c = copy_version(self, src, &mut working_target, step, idx, &mut created_paths)?;
                     all_added_rels.push(c.new_rel.clone());
+                    if let Some(vs) = c.stems.clone() {
+                        all_added_stems.push((c.new_unit.clone(), vs));
+                    }
                     copied.push(c);
                 }
                 rewrite_provenance(&copied)?;
@@ -420,6 +459,9 @@ impl Library {
                     rec.current = Some(rec.versions.len() - 1);
                 }
                 rec.updated = Some(Local::now());
+            }
+            for (unit, vs) in &all_added_stems {
+                a.stems.insert(unit.clone(), vs.clone());
             }
             for b in &extra_boards {
                 if !a.boards.contains(b) {
@@ -510,6 +552,11 @@ impl Library {
                     updated: Some(Local::now()),
                 },
             );
+            for c in &copied {
+                if let Some(vs) = &c.stems {
+                    a.stems.insert(c.new_unit.clone(), vs.clone());
+                }
+            }
             Ok(())
         });
 
@@ -530,6 +577,9 @@ impl Library {
             r.current = current_rel.and_then(|cur| r.versions.iter().position(|v| v == &cur)).or_else(|| Some(r.versions.len() - 1));
             let gone = a.deleted.entry(step).or_default();
             *gone = (*gone).max(max_removed_num);
+            for c in &copied {
+                a.stems.remove(&c.old_unit);
+            }
             a.hidden |= self.hides_new();
             Ok(())
         });
@@ -648,6 +698,11 @@ impl Library {
                 r.current = Some(r.versions.len() - 1);
             }
             r.updated = Some(Local::now());
+            for c in &copied {
+                if let Some(vs) = &c.stems {
+                    a.stems.insert(c.new_unit.clone(), vs.clone());
+                }
+            }
             a.hidden |= target_hidden;
             Ok(())
         });
@@ -672,6 +727,9 @@ impl Library {
                 .or_else(|| (!r.versions.is_empty()).then(|| r.versions.len() - 1));
             let gone = a.deleted.entry(step).or_default();
             *gone = (*gone).max(max_removed_num);
+            for c in &copied {
+                a.stems.remove(&c.old_unit);
+            }
             a.hidden |= self.hides_new();
             Ok(())
         });
@@ -1016,5 +1074,60 @@ mod tests {
         let new_base = lib.abs(&split.created[0], Path::new("picture-1.png"));
         let doc_after: serde_json::Value = serde_json::from_slice(&std::fs::read(p3.with_extension("sketch.json")).unwrap()).unwrap();
         assert_eq!(doc_after["base"].as_str(), Some(new_base.to_string_lossy().as_ref()));
+    }
+
+    #[test]
+    fn merge_and_split_preserve_song_version_stems() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::new(dir.path());
+        let mut s1 = lib.create(Have::Idea, Want::Music, "song one", "song one", 1, vec![Step::Music]).unwrap();
+        add_music(&lib, &mut s1, b"s1-v1", "song one");
+
+        let mut s2 = lib.create(Have::Idea, Want::Music, "song two", "song two", 2, vec![Step::Music]).unwrap();
+        let s2_v1 = add_music(&lib, &mut s2, b"s2-v1", "song two");
+        let stems_dir = lib.dir(&s2.id).join("music-1-stems");
+        std::fs::create_dir_all(&stems_dir).unwrap();
+        let voc_abs = stems_dir.join("vocals.wav");
+        std::fs::write(&voc_abs, b"vocals-data").unwrap();
+        let mut rec = Record::new(
+            "music",
+            "audio.cpp",
+            crate::provenance::FileRef { path: voc_abs.clone(), sha256: String::new() },
+            &[],
+            serde_json::json!({ "tool": "separate", "stem": "vocals", "from_asset": s2.id, "from_version": "v1" }),
+        );
+        rec.inputs.push(crate::provenance::FileRef { path: s2_v1, sha256: String::new() });
+        rec.write().unwrap();
+        lib.set_version_stems(
+            &mut s2,
+            "music-1",
+            VersionStems {
+                overlap: 4,
+                stems: vec![StemEntry { key: "vocals".into(), label: "Vocals".into(), file: PathBuf::from("music-1-stems/vocals.wav") }],
+            },
+        )
+        .unwrap();
+
+        // Merge s2 into s1: s2's music-1 becomes music-2 with music-2-stems/vocals.wav.
+        lib.merge_assets(&s1.id, std::slice::from_ref(&s2.id)).unwrap();
+        let merged = lib.load(&s1.id).unwrap();
+        let vs = merged.version_stems(1).expect("v2 has stems after merge");
+        assert_eq!(vs.stems[0].file, PathBuf::from("music-2-stems/vocals.wav"));
+        let copied_voc = lib.abs(&merged, &vs.stems[0].file);
+        assert_eq!(std::fs::read(&copied_voc).unwrap(), b"vocals-data");
+        let prov = Record::read(&copied_voc).unwrap();
+        assert_eq!(prov.output.path, copied_voc);
+        assert_eq!(prov.settings["from_asset"], s1.id);
+        assert_eq!(prov.settings["from_version"], "v2");
+        assert_eq!(prov.inputs[0].path, lib.abs(&merged, Path::new("music-2.wav")));
+
+        // Split v2 back out into its own asset: music-2-stems moves to new asset's music-1-stems and leaves s1.
+        let split = lib.split_versions(&s1.id, &[1], Some("Separated")).unwrap();
+        assert!(split.source.stems.is_empty());
+        assert!(split.source.stems_status().is_none());
+        let child = lib.load(&split.created[0].id).unwrap();
+        let child_vs = child.version_stems(0).expect("child v1 has stems");
+        assert_eq!(child_vs.stems[0].file, PathBuf::from("music-1-stems/vocals.wav"));
+        assert!(lib.abs(&child, &child_vs.stems[0].file).is_file());
     }
 }

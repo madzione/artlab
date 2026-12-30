@@ -16,6 +16,7 @@ mod stage;
 mod track_list;
 pub mod wave;
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use artlab_core::Asset;
@@ -37,12 +38,12 @@ pub(crate) use records::{
     record_of, show_record, single_from,
 };
 pub(crate) use save_record::{finished as record_saved, folder_picked, open as save_record, window as save_window};
-pub use separate::{SeparateForm, Separated};
+pub use separate::{SeparateForm, SeparateTask};
 pub(crate) use separate::{event as separate_event, files_picked as separate_files_picked};
 
 use crate::image_studio::GalleryTab;
 use crate::state::{Mode, Studio};
-use crate::theme::{self, ACCENT, BG, CARD, CARD_HI, LINE, PANEL, TEXT, TEXT2, TEXT3, icon};
+use crate::theme::{self, ACCENT, BG, CARD, CARD_HI, LINE, PANEL, TEXT, TEXT2, TEXT3, WARN, icon};
 use crate::ui::truncate;
 use crate::viewer::ViewerState;
 
@@ -95,9 +96,10 @@ pub struct MusicState {
     pub tool: MusicTool,
     pub form: GenerateForm,
     pub separate: SeparateForm,
-    pub separated: Option<Separated>,
+    /// Which stem keys are ticked for Save mix, keyed by `(asset_id, version_unit)`.
+    pub separate_mix: HashMap<(String, String), HashSet<String>>,
     /// Separation tasks queued in this session (forgotten on hide, so late events stay quiet).
-    pub separate_tasks: Vec<TaskId>,
+    pub separate_tasks: Vec<SeparateTask>,
     pub finish: FinishForm,
     pub records: RecordsState,
     /// The music asset in the player, and the version shown (None: its current one).
@@ -120,7 +122,7 @@ impl MusicState {
             tool: MusicTool::Generate,
             form: GenerateForm::default(),
             separate: SeparateForm::default(),
-            separated: None,
+            separate_mix: HashMap::new(),
             separate_tasks: Vec::new(),
             finish: FinishForm::default(),
             records: RecordsState::new(),
@@ -399,6 +401,7 @@ pub(crate) fn versions(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Conte
     let versions: Vec<(usize, PathBuf)> =
         a.step(Step::Music).map(|s| s.versions.iter().enumerate().map(|(i, v)| (i, lib.abs(&a, v))).collect()).unwrap_or_default();
     let current = a.step(Step::Music).and_then(|s| s.current);
+    let song_stems = a.stems_status();
     let on = file.map(|f| f.0);
     ui.label(theme::weak(format!(
         "{}  ·  {} version{}",
@@ -407,10 +410,13 @@ pub(crate) fn versions(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Conte
         if versions.len() == 1 { "" } else { "s" }
     )));
     ui.add_space(4.0);
+    let mut open_sep: Option<usize> = None;
     egui::ScrollArea::vertical().id_salt("music-versions").auto_shrink([false, false]).show(ui, |ui| {
         for (i, path) in versions.iter().rev() {
             let rec = studio.meta.record(path);
             let selected = on == Some(*i);
+            let vs = a.version_stems(*i);
+            let is_cur = current == Some(*i);
             let resp = egui::Frame::new()
                 .fill(if selected { *CARD_HI } else { *CARD })
                 .corner_radius(10)
@@ -421,8 +427,28 @@ pub(crate) fn versions(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Conte
                     let num = a.step(Step::Music).map_or(i + 1, |s| s.number(*i));
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(format!("v{num}")).font(theme::semibold(13.0)).color(*TEXT));
-                        if current == Some(*i) {
+                        if is_cur {
                             ui.label(RichText::new(icon::STAR).size(11.0).color(*ACCENT)).on_hover_text("In use");
+                        }
+                        if let Some(vs) = vs {
+                            let colour = if is_cur { *ACCENT } else { *TEXT2 };
+                            let lbl = format!("{} {} stems", icon::ARROWS_SPLIT, vs.stems.len());
+                            if ui
+                                .add(egui::Label::new(RichText::new(lbl).size(11.0).color(colour)).sense(Sense::click()))
+                                .on_hover_text("Click to open separated stems for this version")
+                                .clicked()
+                            {
+                                open_sep = Some(*i);
+                            }
+                        } else if is_cur && let Some(artlab_core::StemsStatus::Outdated { from_number, .. }) = &song_stems {
+                            let lbl = format!("{} stems outdated (v{from_number})", icon::WARNING);
+                            if ui
+                                .add(egui::Label::new(RichText::new(lbl).size(11.0).color(*WARN)).sense(Sense::click()))
+                                .on_hover_text(format!("Separated audio is from v{from_number}. Click to open Separate."))
+                                .clicked()
+                            {
+                                open_sep = Some(*i);
+                            }
                         }
                     });
                     let (wr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
@@ -445,6 +471,12 @@ pub(crate) fn versions(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Conte
             ui.add_space(6.0);
         }
     });
+    if let Some(idx) = open_sep {
+        show_music(studio, &a.id, Some(idx));
+        studio.music.separate.external = None;
+        studio.music.separate.show_source = false;
+        studio.music.tool = MusicTool::Separate;
+    }
 }
 
 /// A version's right-click menu: open the file, or move it to the trash.

@@ -465,6 +465,23 @@ fn card(
         ui.painter().rect_filled(mark, 5, theme::shade(200));
         ui.painter().text(mark.center(), Align2::CENTER_CENTER, icon::EYE_SLASH, egui::FontId::proportional(13.0), theme::OVER);
     }
+    let stems_status = (a.want == Want::Music).then(|| a.stems_status()).flatten();
+    if let Some(st) = &stems_status {
+        let x_off = if a.hidden { 34.0 } else { 6.0 };
+        let (label, ink, border) = match st {
+            artlab_core::StemsStatus::Current { count, .. } => (format!("{} {count}", icon::ARROWS_SPLIT), theme::OVER, None),
+            artlab_core::StemsStatus::Outdated { .. } => {
+                (format!("{} Outdated", icon::ARROWS_SPLIT), theme::OVER_WARN, Some(theme::OVER_WARN))
+            }
+        };
+        let g = ui.painter().layout_no_wrap(label, egui::FontId::proportional(10.0), ink);
+        let pill = egui::Rect::from_min_size(img.left_bottom() + vec2(x_off, -26.0), g.size() + vec2(10.0, 6.0));
+        ui.painter().rect_filled(pill, 5, theme::shade(215));
+        if let Some(bc) = border {
+            ui.painter().rect_stroke(pill, 5, Stroke::new(1.0, bc), egui::StrokeKind::Inside);
+        }
+        ui.painter().galley(pill.min + vec2(5.0, 3.0), g, ink);
+    }
     if let Some(b) = badge(studio, a) {
         let g = ui.painter().layout_no_wrap(b.to_string(), egui::FontId::proportional(10.5), theme::OVER);
         let lab = egui::Rect::from_min_size(img.min + vec2(6.0, 6.0), g.size() + vec2(10.0, 6.0));
@@ -491,6 +508,15 @@ fn card(
                 _ => "picture",
             };
             (format!("Stopped · no {what}"), *theme::BAD)
+        } else if let Some(st) = &stems_status {
+            match st {
+                artlab_core::StemsStatus::Current { count, .. } => {
+                    (format!("{n} ver · {count} stems"), if busy { *ACCENT } else { *TEXT3 })
+                }
+                artlab_core::StemsStatus::Outdated { .. } => {
+                    (format!("{n} ver · stems outdated"), if busy { *ACCENT } else { *theme::WARN })
+                }
+            }
         } else {
             (format!("{n} version{}", if n == 1 { "" } else { "s" }), if busy { *ACCENT } else { *TEXT3 })
         }
@@ -515,15 +541,25 @@ fn card(
     if open {
         ui.painter().rect_stroke(r, 10, Stroke::new(1.5, *ACCENT), egui::StrokeKind::Inside);
     }
-    let resp = resp.on_hover_text(if a.want == Want::Record {
+    let hover = if a.want == Want::Record {
         crate::music_studio::record_told(a)
     } else if a.want == Want::Film {
         crate::video_studio::films::film_told(a)
-    } else if a.description.is_empty() {
-        a.name.clone()
     } else {
-        a.description.clone()
-    });
+        let mut s = if a.description.is_empty() { a.name.clone() } else { a.description.clone() };
+        if let Some(st) = &stems_status {
+            match st {
+                artlab_core::StemsStatus::Current { number, count, .. } => {
+                    s.push_str(&format!("\nSeparated audio: {count} stems (v{number})"));
+                }
+                artlab_core::StemsStatus::Outdated { from_number, current_number, count, .. } => {
+                    s.push_str(&format!("\nSeparated audio outdated: {count} stems from v{from_number} (current is v{current_number})"));
+                }
+            }
+        }
+        s
+    };
+    let resp = resp.on_hover_text(hover);
     // In Video › Films, draw a one-click "+ Add" button on Video, Picture and Music cards to append directly onto the film's timeline.
     let mut quick_add_to_film = false;
     if in_films && matches!(a.want, Want::Video | Want::Picture | Want::Music) {
@@ -549,7 +585,7 @@ fn card(
                     studio.music.tool = crate::music_studio::MusicTool::Generate;
                 } else if studio.music.tool == crate::music_studio::MusicTool::Separate {
                     studio.music.separate.external = None;
-                    studio.music.separate.show_results = false;
+                    studio.music.separate.show_source = false;
                 }
             }
             Mode::Video if a.want == Want::Film => crate::video_studio::films::show_film(studio, &a.id),
@@ -653,13 +689,20 @@ fn card(
             studio.video.renaming = Some((a.id.clone(), a.name.clone()));
             ui.close();
         }
-        if a.want == Want::Music && ui.button(format!("{}  Separate into stems", icon::ARROWS_SPLIT)).clicked() {
-            crate::music_studio::show_music(studio, &a.id, None);
-            studio.music.separate.external = None;
-            studio.music.separate.show_results = false;
-            studio.music.tool = crate::music_studio::MusicTool::Separate;
-            crate::image_studio::set_mode(studio, Mode::Music);
-            ui.close();
+        if a.want == Want::Music {
+            let sep_label = match &stems_status {
+                Some(artlab_core::StemsStatus::Outdated { .. }) => "Re-separate stems (outdated)",
+                Some(artlab_core::StemsStatus::Current { .. }) => "View separated stems",
+                None => "Separate into stems",
+            };
+            if ui.button(format!("{}  {sep_label}", icon::ARROWS_SPLIT)).clicked() {
+                crate::music_studio::show_music(studio, &a.id, None);
+                studio.music.separate.external = None;
+                studio.music.separate.show_source = false;
+                studio.music.tool = crate::music_studio::MusicTool::Separate;
+                crate::image_studio::set_mode(studio, Mode::Music);
+                ui.close();
+            }
         }
         if a.want == Want::Music && ui.button(format!("{}  Rename…", icon::PENCIL_SIMPLE)).clicked() {
             // Renamed in the player's header, where the name is shown.

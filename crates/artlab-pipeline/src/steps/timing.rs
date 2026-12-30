@@ -713,6 +713,7 @@ mod tests {
             source: secret.into(),
             source_asset: Some(secret.into()),
             source_name: secret.into(),
+            source_version_index: Some(0),
             source_version: Some("v1".into()),
             stems: vec![bs_roformer::Stem::Vocals],
             instrumental: false,

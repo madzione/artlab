@@ -189,6 +189,8 @@ pub const ON_EMBER: Color32 = rgb(0x1A0E06);
 /// Text and marks on a dark shade over a picture.
 pub const OVER: Color32 = DARK.text;
 pub const OVER2: Color32 = DARK.text2;
+/// Warning text and marks on a dark shade over a picture or waveform card.
+pub const OVER_WARN: Color32 = DARK.warn;
 /// The empty part of a progress line on such a shade.
 pub const OVER_LINE: Color32 = DARK.line;
 

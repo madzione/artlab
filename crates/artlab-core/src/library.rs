@@ -130,6 +130,9 @@ pub struct Asset {
     /// For a film of the Video studio (docs/video-studio.md#films): its look, cast references, tracks and clips.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub film: Option<crate::films::FilmInfo>,
+    /// Separated audio per song version, keyed by version unit (e.g. `"music-1"` → stems in `music-1-stems/`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub stems: BTreeMap<String, crate::stems::VersionStems>,
 }
 
 impl Asset {
@@ -175,6 +178,50 @@ impl Asset {
     pub fn shown_model(&self, inputs_of: &mut dyn FnMut(&Path) -> Vec<PathBuf>) -> Option<&Path> {
         let fresh = Step::MODELS.into_iter().find(|s| self.current(*s).is_some() && self.stale(*s, inputs_of).is_none());
         fresh.or_else(|| Step::MODELS.into_iter().find(|s| self.current(*s).is_some())).and_then(|s| self.current(s))
+    }
+
+    /// Separated stems saved for `Step::Music` version `index`, if any.
+    pub fn version_stems(&self, index: usize) -> Option<&crate::stems::VersionStems> {
+        let rel = self.step(Step::Music)?.versions.get(index)?;
+        let unit = version_unit(rel)?;
+        self.stems.get(&unit).filter(|s| !s.stems.is_empty())
+    }
+
+    /// Separation status for this song's current version: `Current` when the current version has
+    /// separated stems, `Outdated` when only another (older) version has separated stems, `None`
+    /// when no version has separated stems.
+    pub fn stems_status(&self) -> Option<crate::stems::StemsStatus> {
+        let current = self.step(Step::Music)?.current?;
+        self.stems_status_for(current)
+    }
+
+    /// Separation status when viewing `Step::Music` version `index`: `Current` if `index` has its
+    /// own separated stems, `Outdated` if `index` does not while another version of this song does.
+    pub fn stems_status_for(&self, index: usize) -> Option<crate::stems::StemsStatus> {
+        let rec = self.step(Step::Music)?;
+        let rel = rec.versions.get(index)?;
+        let unit = version_unit(rel)?;
+        let number = rec.number(index);
+        if let Some(s) = self.stems.get(&unit).filter(|s| !s.stems.is_empty()) {
+            return Some(crate::stems::StemsStatus::Current { version: index, unit, number, count: s.stems.len() });
+        }
+        // Check other versions (newest first) to see if separated audio exists from an older/other version.
+        for (i, v) in rec.versions.iter().enumerate().rev() {
+            if i == index {
+                continue;
+            }
+            let Some(u) = version_unit(v) else { continue };
+            if let Some(s) = self.stems.get(&u).filter(|s| !s.stems.is_empty()) {
+                return Some(crate::stems::StemsStatus::Outdated {
+                    from_version: i,
+                    from_unit: u,
+                    from_number: rec.number(i),
+                    current_number: number,
+                    count: s.stems.len(),
+                });
+            }
+        }
+        None
     }
 
     /// The most advanced step that has a file, for the Library's status line.
@@ -382,6 +429,7 @@ impl Library {
             hidden: self.hide_new,
             record: None,
             film: None,
+            stems: BTreeMap::new(),
         };
         self.save(&asset)?;
         Ok(asset)
@@ -534,8 +582,12 @@ impl Library {
             bail!("no version {index}");
         }
         let number = rec.number(index);
+        let removed_unit = (step == Step::Music).then(|| rec.versions.get(index).and_then(|p| version_unit(p))).flatten();
         for f in self.version_files(asset, step, index) {
             self.discard(&f)?;
+        }
+        if let Some(unit) = removed_unit {
+            asset.stems.remove(&unit);
         }
         let gone = asset.deleted.entry(step).or_default();
         *gone = (*gone).max(number);
@@ -607,6 +659,56 @@ impl Library {
             }
             rec.updated = Some(Local::now());
             asset.hidden |= self.hide_new;
+            Ok(())
+        })
+    }
+
+    /// Record separated stems saved for song version `unit` (e.g. `"music-1"`).
+    pub fn set_version_stems(&self, asset: &mut Asset, unit: &str, stems: crate::stems::VersionStems) -> Result<()> {
+        self.modify(asset, |asset| {
+            if stems.stems.is_empty() {
+                asset.stems.remove(unit);
+            } else {
+                asset.stems.insert(unit.to_string(), stems);
+            }
+            asset.hidden |= self.hide_new;
+            Ok(())
+        })
+    }
+
+    /// Delete one separated stem (`key`) from song version `unit` (e.g. `"music-1"`): its WAV and
+    /// provenance sidecar go to the trash, and it leaves the version's stem list (removing the
+    /// `<unit>-stems` folder once empty). Refused while the song's Music step is running.
+    pub fn delete_version_stem(&self, asset: &mut Asset, unit: &str, key: &str) -> Result<()> {
+        self.modify(asset, |asset| {
+            if asset.step(Step::Music).is_some_and(|r| matches!(r.state, StepState::Running | StepState::Queued)) {
+                bail!("Music is running; wait for it to finish");
+            }
+            let rel = asset
+                .stems
+                .get(unit)
+                .and_then(|vs| vs.stems.iter().find(|e| e.key == key))
+                .map(|e| e.file.clone())
+                .with_context(|| format!("no {key} stem on {unit}"))?;
+            let wav = self.abs(asset, &rel);
+            if wav.exists() {
+                self.discard(&wav)?;
+            }
+            let prov = crate::provenance::Record::path_for(&wav);
+            if prov.exists() {
+                self.discard(&prov)?;
+            }
+            let empty = if let Some(vs) = asset.stems.get_mut(unit) {
+                vs.stems.retain(|e| e.key != key);
+                vs.stems.is_empty()
+            } else {
+                false
+            };
+            if empty {
+                asset.stems.remove(unit);
+                let dir = self.dir(&asset.id).join(crate::stems::stems_dir_name(unit));
+                std::fs::remove_dir(dir).ok();
+            }
             Ok(())
         })
     }
@@ -952,5 +1054,84 @@ mod tests {
             assert!(lib.dir(bad).starts_with(lib.root()));
         }
         assert!(outside.join(ASSET_FILE).is_file(), "outside folder untouched");
+    }
+
+    #[test]
+    fn song_stems_status_outdated_on_new_version_and_cleaned_on_delete() {
+        use crate::stems::{StemEntry, StemsStatus, VersionStems, stem_rel_path};
+
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::new(dir.path().join("lib")).with_trash(dir.path().join("trash"));
+        let mut song = lib.create(Have::Idea, Want::Music, "neon rain", "p", 1, vec![Step::Music]).unwrap();
+        let root = lib.dir(&song.id);
+
+        std::fs::write(root.join("music-1.wav"), b"v1").unwrap();
+        lib.set_step(&mut song, Step::Music, StepState::Done, Some("music-1.wav".into()), Some(1.0)).unwrap();
+        assert_eq!(song.stems_status(), None);
+
+        // Save separated audio for v1.
+        std::fs::create_dir_all(root.join("music-1-stems")).unwrap();
+        std::fs::write(root.join("music-1-stems/vocals.wav"), b"voc").unwrap();
+        std::fs::write(root.join("music-1-stems/drums.wav"), b"drm").unwrap();
+        let vs1 = VersionStems {
+            overlap: 4,
+            stems: vec![
+                StemEntry { key: "vocals".into(), label: "Vocals".into(), file: stem_rel_path("music-1", "vocals") },
+                StemEntry { key: "drums".into(), label: "Drums".into(), file: stem_rel_path("music-1", "drums") },
+            ],
+        };
+        lib.set_version_stems(&mut song, "music-1", vs1).unwrap();
+        assert_eq!(song.stems_status(), Some(StemsStatus::Current { version: 0, unit: "music-1".into(), number: 1, count: 2 }));
+
+        // Generating a new version v2 makes the song's separated audio outdated.
+        std::fs::write(root.join("music-2.wav"), b"v2").unwrap();
+        lib.set_step(&mut song, Step::Music, StepState::Done, Some("music-2.wav".into()), Some(1.0)).unwrap();
+        assert_eq!(
+            song.stems_status(),
+            Some(StemsStatus::Outdated { from_version: 0, from_unit: "music-1".into(), from_number: 1, current_number: 2, count: 2 })
+        );
+        // Viewing v1 directly sees v1's stems as current for v1; viewing v2 sees them as outdated.
+        assert_eq!(song.stems_status_for(0), Some(StemsStatus::Current { version: 0, unit: "music-1".into(), number: 1, count: 2 }));
+        assert!(song.stems_status_for(1).unwrap().is_outdated());
+
+        // Switching current back to v1 makes stems up to date again; switching back to v2 flags outdated again.
+        lib.use_version(&mut song, Step::Music, 0).unwrap();
+        assert!(!song.stems_status().unwrap().is_outdated());
+        lib.use_version(&mut song, Step::Music, 1).unwrap();
+        assert!(song.stems_status().unwrap().is_outdated());
+
+        // Separating v2 brings stems up to date while preserving v1's stems.
+        std::fs::create_dir_all(root.join("music-2-stems")).unwrap();
+        std::fs::write(root.join("music-2-stems/vocals.wav"), b"voc2").unwrap();
+        let vs2 = VersionStems {
+            overlap: 2,
+            stems: vec![StemEntry { key: "vocals".into(), label: "Vocals".into(), file: stem_rel_path("music-2", "vocals") }],
+        };
+        lib.set_version_stems(&mut song, "music-2", vs2).unwrap();
+        assert_eq!(song.stems_status(), Some(StemsStatus::Current { version: 1, unit: "music-2".into(), number: 2, count: 1 }));
+        assert!(song.version_stems(0).is_some());
+        assert!(song.version_stems(1).is_some());
+
+        // Deleting v2 trashes music-2-stems/ and removes its metadata; current falls back to v1 which still has stems.
+        lib.delete_version(&mut song, Step::Music, 1).unwrap();
+        assert!(!root.join("music-2-stems").exists());
+        assert!(dir.path().join("trash/files/music-2-stems/vocals.wav").is_file());
+        assert_eq!(song.stems_status(), Some(StemsStatus::Current { version: 0, unit: "music-1".into(), number: 1, count: 2 }));
+
+        // Deleting an individual stem moves its WAV + provenance to trash and keeps the rest.
+        let voc_prov = crate::provenance::Record::path_for(&root.join("music-1-stems/vocals.wav"));
+        std::fs::write(&voc_prov, b"{}").unwrap();
+        lib.delete_version_stem(&mut song, "music-1", "vocals").unwrap();
+        assert!(!root.join("music-1-stems/vocals.wav").exists());
+        assert!(!voc_prov.exists());
+        assert!(dir.path().join("trash/files/vocals.wav").is_file());
+        assert!(root.join("music-1-stems/drums.wav").is_file());
+        assert_eq!(song.stems_status(), Some(StemsStatus::Current { version: 0, unit: "music-1".into(), number: 1, count: 1 }));
+
+        // Deleting the last stem removes the now-empty folder and clears the stems indicator.
+        lib.delete_version_stem(&mut song, "music-1", "drums").unwrap();
+        assert!(!root.join("music-1-stems").exists());
+        assert!(song.stems.is_empty());
+        assert_eq!(song.stems_status(), None);
     }
 }

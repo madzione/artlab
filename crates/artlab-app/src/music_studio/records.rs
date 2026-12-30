@@ -70,6 +70,8 @@ pub struct Row {
     pub version: Option<usize>,
     /// Made with another artist style than the record has now.
     pub older: bool,
+    /// Separated audio status of the song's current version.
+    pub stems: Option<artlab_core::StemsStatus>,
 }
 
 pub struct RecordsState {
@@ -227,10 +229,12 @@ pub(crate) fn rows(studio: &mut Studio, record: &Asset) -> Arc<Vec<Row>> {
         .map(|t| {
             let song = t.id.as_ref().and_then(|id| studio.assets.iter().find(|a| &a.id == id));
             let version = song.and_then(|a| a.step(Step::Music)).and_then(|s| s.current.map(|i| s.number(i)));
+            let stems = song.and_then(|a| a.stems_status());
             Row {
                 place: t.place,
                 older: t.file.as_ref().is_some_and(|f| steps::older_style(record, f)),
                 version,
+                stems,
                 id: t.id,
                 name: t.name,
                 own: t.own,
@@ -815,6 +819,7 @@ mod tests {
             seconds: 1.0,
             version: None,
             older: false,
+            stems: None,
         };
         let rows = [row(1, Some("a")), row(2, None), row(3, Some("c"))];
         let to = |file: &str, ahead, round| beside(&rows, std::path::Path::new(file), ahead, round).map(|r| r.place);

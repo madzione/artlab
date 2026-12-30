@@ -1179,7 +1179,7 @@ pub enum MusicCmd {
     /// Give a song the name it is shown by (the description stays).
     Rename { asset: String, name: String },
     /// Separate a song or audio file into six stems with BS-RoFormer-SW (vocals, drums, bass, guitar, piano, other,
-    /// and optional instrumental). Each kept stem becomes a music asset in the Library.
+    /// and optional instrumental). Stems are saved as part of the song version (external files are imported as a song).
     Separate {
         /// Music asset in the Library, or an audio/video file on disk.
         song: String,
@@ -2332,8 +2332,13 @@ fn run_command(cmd: Command, hidden: bool, runner: &Runner, rx: &mpsc::Receiver<
         Command::Wording { cmd } => wording(runner, cmd.unwrap_or(WordingCmd::List))?,
         Command::List => {
             for a in runner.library().list().into_iter().filter(|a| hidden || !a.hidden) {
+                let stems = match a.stems_status() {
+                    Some(artlab_core::StemsStatus::Current { count, .. }) => format!("  [{count} stems]"),
+                    Some(artlab_core::StemsStatus::Outdated { from_number, .. }) => format!("  [stems outdated: v{from_number}]"),
+                    None => String::new(),
+                };
                 let mark = if a.hidden { "  (hidden)" } else { "" };
-                println!("{:<48} {:<12} {}{mark}", a.id, a.status_line(), a.name);
+                println!("{:<48} {:<12} {}{stems}{mark}", a.id, a.status_line(), a.name);
             }
         }
         Command::Merge { target, sources } => {
@@ -2963,16 +2968,16 @@ fn music(runner: &Runner, rx: &mpsc::Receiver<Event>, cmd: MusicCmd) -> Result<(
         MusicCmd::Separate { song, version: v, stems, instrumental, overlap, out_dir } => {
             use artlab_pipeline::{SeparateJob, Stem};
             let file = PathBuf::from(&song);
-            let (source, source_asset, source_name, source_version) = if file.is_file() {
+            let (source, source_asset, source_name, source_version_index, source_version) = if file.is_file() {
                 let abs = std::path::absolute(&file)?;
                 let name = abs.file_stem().map(|s| s.to_string_lossy().replace(['_', '-'], " ")).unwrap_or_else(|| "audio".into());
-                (abs, None, name, None)
+                (abs, None, name, None, None)
             } else {
                 let (a, i) = version(&song, v).with_context(|| format!("{song} is neither a sound file nor music of the Library"))?;
                 let rec = a.step(Step::Music).context("no music")?;
                 let path = lib.abs(&a, &rec.versions[i]);
                 let ver = format!("v{}", rec.number(i));
-                (path, Some(a.id), a.name, Some(ver))
+                (path, Some(a.id), a.name, Some(i), Some(ver))
             };
             let mut want_stems = Vec::new();
             let mut want_inst = instrumental;
@@ -3006,6 +3011,7 @@ fn music(runner: &Runner, rx: &mpsc::Receiver<Event>, cmd: MusicCmd) -> Result<(
                 source,
                 source_asset,
                 source_name: source_name.clone(),
+                source_version_index,
                 source_version,
                 stems: want_stems,
                 instrumental: want_inst,
@@ -3018,19 +3024,20 @@ fn music(runner: &Runner, rx: &mpsc::Receiver<Event>, cmd: MusicCmd) -> Result<(
             if let Some(dir) = &out_dir {
                 std::fs::create_dir_all(dir)?;
             }
-            for id in made {
-                let a = lib.load(&id)?;
-                let rel = a.current(Step::Music).context("no stem file")?;
-                let p = lib.abs(&a, rel);
-                let rec = artlab_core::provenance::Record::read(&p);
-                let key = rec.as_ref().and_then(|r| r.settings["stem"].as_str()).unwrap_or("stem");
+            let id = made.into_iter().next().context("no separated song recorded")?;
+            let a = lib.load(&id)?;
+            let idx = source_version_index.or_else(|| a.step(Step::Music).and_then(|r| r.current)).context("no music version")?;
+            let vs = a.version_stems(idx).context("no separated stems saved")?;
+            let ver = a.step(Step::Music).map_or(idx + 1, |r| r.number(idx));
+            for entry in &vs.stems {
+                let p = lib.abs(&a, &entry.file);
                 let len = artlab_core::sound::seconds_of(&p).map(clock).unwrap_or_default();
                 if let Some(dir) = &out_dir {
-                    let dst = dir.join(format!("{key}.wav"));
+                    let dst = dir.join(format!("{}.wav", entry.key));
                     std::fs::copy(&p, &dst)?;
-                    println!("{}  {key:<12}  {}  ({len}) -> {}", a.id, p.display(), dst.display());
+                    println!("{}  v{ver}  {:<12}  {}  ({len}) -> {}", a.id, entry.key, p.display(), dst.display());
                 } else {
-                    println!("{}  {key:<12}  {}  ({len})", a.id, p.display());
+                    println!("{}  v{ver}  {:<12}  {}  ({len})", a.id, entry.key, p.display());
                 }
             }
         }

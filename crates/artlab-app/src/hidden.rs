@@ -115,7 +115,8 @@ fn in_use(studio: &Studio, a: &Asset) -> bool {
         || film_in_use
         || m.player.state().file.as_deref().is_some_and(file)
         || m.separate.external.as_deref().is_some_and(file)
-        || m.separated.as_ref().is_some_and(|s| s.holds(&a.id))
+        || m.separate_mix.keys().any(|(id, _)| id == &a.id)
+        || m.separate_tasks.iter().any(|t| t.source_asset.as_deref() == Some(a.id.as_str()))
         || v.play.frames.as_ref().is_some_and(|f| file(&f.file))
         || [&r.open, &r.playing, &r.first_song, &m.form.record].into_iter().any(|x| id(x.as_deref()))
         || r.save.as_ref().is_some_and(|s| s.record == a.id)
@@ -164,7 +165,8 @@ fn clear(studio: &mut Studio, viewer: &mut ViewerState, ctx: &egui::Context) {
     let m = &mut studio.music;
     m.player.stop();
     m.waves.clear();
-    (m.form, m.separate, m.separated, m.finish, m.shown, m.renaming) = Default::default();
+    (m.form, m.separate, m.finish, m.shown, m.renaming) = Default::default();
+    m.separate_mix.clear();
     m.separate_tasks.clear();
     m.records = crate::music_studio::RecordsState::new();
     let v = &mut studio.video;

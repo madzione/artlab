@@ -171,6 +171,7 @@ fn play_button(ui: &mut egui::Ui, size: f32, playing: bool, on: bool) -> egui::R
 /// What a click in a song's menu asks for.
 enum Do {
     Open,
+    Separate,
     Use,
     Again,
     Make,
@@ -299,17 +300,49 @@ pub(super) fn song_line(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Cont
         ui.painter().text(pos2(at.min.x - 4.0, r.center().y), Align2::RIGHT_CENTER, what, FontId::proportional(12.0), *TEXT3);
     }
 
-    // Name and own words, with a tag for an older style.
+    // Name and own words, with tags for an older style and separated audio status.
     let words = Rect::from_min_max(pos2(r.min.x + 66.0, r.min.y), pos2(wave_r.min.x - 18.0, r.max.y));
     let name = two_lines(ui, words, &row.name, &row.own, *TEXT);
+    let mut tag_x = name.max.x + 8.0;
     if row.older && task.is_none() {
         let g = ui.painter().layout_no_wrap("older style".into(), FontId::proportional(11.0), *WARN);
-        let t = Rect::from_min_size(pos2(name.max.x + 8.0, name.center().y - 9.0), vec2(g.size().x + 14.0, 18.0));
+        let t = Rect::from_min_size(pos2(tag_x, name.center().y - 9.0), vec2(g.size().x + 14.0, 18.0));
         if t.max.x < words.max.x {
             ui.painter().rect_stroke(t, 9, Stroke::new(1.0, theme::faded(*WARN, 0.6)), egui::StrokeKind::Inside);
             ui.painter().galley(t.center() - g.size() / 2.0, g, *WARN);
             ui.interact(t, ui.id().with(("older", &a.id, i, live)), Sense::hover())
                 .on_hover_text("Made before the artist style was changed. Make it again from its menu.");
+            tag_x = t.max.x + 6.0;
+        }
+    }
+    if let Some(st) = &row.stems
+        && task.is_none()
+    {
+        let (label, colour, stroke, tip) = match st {
+            artlab_core::StemsStatus::Current { count, number, .. } => (
+                format!("{} {count}", icon::ARROWS_SPLIT),
+                *TEXT2,
+                *LINE,
+                format!("v{number} has {count} separated stems. Click to open Separate."),
+            ),
+            artlab_core::StemsStatus::Outdated { from_number, current_number, count, .. } => (
+                "stems outdated".into(),
+                *WARN,
+                theme::faded(*WARN, 0.6),
+                format!(
+                    "Separated audio ({count} stems) is from v{from_number}, but v{current_number} is current now. Click to open Separate."
+                ),
+            ),
+        };
+        let g = ui.painter().layout_no_wrap(label, FontId::proportional(11.0), colour);
+        let t = Rect::from_min_size(pos2(tag_x, name.center().y - 9.0), vec2(g.size().x + 14.0, 18.0));
+        if t.max.x < words.max.x {
+            ui.painter().rect_stroke(t, 9, Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
+            ui.painter().galley(t.center() - g.size() / 2.0, g, colour);
+            let sr = ui.interact(t, ui.id().with(("row-stems", &a.id, i, live)), Sense::click()).on_hover_text(tip);
+            if live && sr.clicked() {
+                todo = Some(Do::Separate);
+            }
         }
     }
 
@@ -338,6 +371,12 @@ fn menu(ui: &mut egui::Ui, studio: &Studio, a: &Asset, row: &Row, task: Option<a
     };
     if row.file.is_some() {
         item(ui, true, icon::WAVEFORM, "Open the song", "Its player, words and versions", Do::Open);
+        let sep_label = match &row.stems {
+            Some(artlab_core::StemsStatus::Outdated { .. }) => "Re-separate stems (outdated)",
+            Some(artlab_core::StemsStatus::Current { .. }) => "View separated stems",
+            None => "Separate into stems",
+        };
+        item(ui, true, icon::ARROWS_SPLIT, sep_label, "Split or play separated stems", Do::Separate);
         let hint = "Generate, with this song's words, lyrics and settings: change them and make new versions";
         item(ui, true, icon::SLIDERS_HORIZONTAL, "Change it in Generate", hint, Do::Use);
         let hint = "A new version with the record's artist style as it is now, the same own words and lyrics, and a new seed";
@@ -364,6 +403,12 @@ fn act(studio: &mut Studio, a: &Asset, row: &Row, d: Do) {
         (Do::Open, Some(id)) => {
             super::show_music(studio, id, None);
             studio.music.tool = MusicTool::Generate;
+        }
+        (Do::Separate, Some(id)) => {
+            super::show_music(studio, id, None);
+            studio.music.separate.external = None;
+            studio.music.separate.show_source = false;
+            studio.music.tool = MusicTool::Separate;
         }
         (Do::Use, Some(id)) => {
             super::show_music(studio, id, None);

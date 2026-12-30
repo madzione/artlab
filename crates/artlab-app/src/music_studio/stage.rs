@@ -12,10 +12,10 @@ use egui::{Align2, Rect, Sense, Stroke, pos2, vec2};
 
 use super::{MusicTool, shown, task_for, wave};
 use crate::state::{Studio, TaskState, TaskView};
-use crate::theme::{self, ACCENT, CARD, CARD_HI, LINE, PANEL, TEXT, TEXT2, TEXT3, icon};
+use crate::theme::{self, ACCENT, CARD, CARD_HI, LINE, PANEL, TEXT, TEXT2, TEXT3, WARN, icon};
 
-const HEADER: f32 = 34.0;
-const STRIP: f32 = 92.0;
+pub(super) const HEADER: f32 = 34.0;
+pub(super) const STRIP: f32 = 92.0;
 const TRANSPORT: f32 = 44.0;
 
 pub(super) fn show(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Context, rect: Rect) {
@@ -93,6 +93,7 @@ fn header(ui: &mut egui::Ui, studio: &mut Studio, a: &Asset, file: Option<&(usiz
             {
                 studio.music.tool = MusicTool::Finish;
             }
+            let stems_status = a.stems_status_for(*i);
             if studio.music.tool != MusicTool::Separate
                 && theme::icon_button(
                     ui,
@@ -103,8 +104,35 @@ fn header(ui: &mut egui::Ui, studio: &mut Studio, a: &Asset, file: Option<&(usiz
                 .clicked()
             {
                 studio.music.separate.external = None;
-                studio.music.separate.show_results = false;
+                studio.music.separate.show_source = false;
                 studio.music.tool = MusicTool::Separate;
+            }
+            if let Some(st) = &stems_status {
+                let (label, fg, stroke, tip) = match st {
+                    artlab_core::StemsStatus::Current { count, number, .. } => (
+                        format!("{}  {count} stems", icon::ARROWS_SPLIT),
+                        *TEXT,
+                        *ACCENT,
+                        format!("v{number} has {count} separated stems. Click to view and play them."),
+                    ),
+                    artlab_core::StemsStatus::Outdated { from_number, current_number, count, .. } => (
+                        format!("{}  Stems outdated", icon::WARNING),
+                        *WARN,
+                        theme::faded(*WARN, 0.7),
+                        format!(
+                            "Separated audio ({count} stems) is from v{from_number}, but v{current_number} is open now. Click to view or separate v{current_number}."
+                        ),
+                    ),
+                };
+                let b = egui::Button::new(egui::RichText::new(label).font(theme::medium(11.5)).color(fg))
+                    .fill(*CARD)
+                    .stroke(Stroke::new(1.0, stroke))
+                    .corner_radius(12);
+                if ui.add(b).on_hover_text(tip).clicked() {
+                    studio.music.separate.external = None;
+                    studio.music.separate.show_source = false;
+                    studio.music.tool = MusicTool::Separate;
+                }
             }
             if job.is_some() {
                 if theme::icon_button(
@@ -422,7 +450,7 @@ fn progress(ui: &mut egui::Ui, r: Rect, t: &TaskView, over: bool) {
 }
 
 /// Every version of the piece as a small waveform; a dashed tile while another one is being made.
-fn versions_strip(
+pub(super) fn versions_strip(
     ui: &mut egui::Ui,
     studio: &mut Studio,
     ctx: &egui::Context,
@@ -437,6 +465,7 @@ fn versions_strip(
     let versions: Vec<(usize, PathBuf)> =
         a.step(Step::Music).map(|s| s.versions.iter().enumerate().map(|(i, v)| (i, lib.abs(a, v))).collect()).unwrap_or_default();
     let current = a.step(Step::Music).and_then(|s| s.current);
+    let song_stems = a.stems_status();
     let inner = r.shrink2(vec2(12.0, 10.0));
     let label = Rect::from_min_size(inner.min, vec2(64.0, inner.height()));
     ui.painter().text(label.left_center() - vec2(0.0, 9.0), Align2::LEFT_CENTER, "Versions", theme::medium(13.0), *TEXT);
@@ -490,21 +519,46 @@ fn versions_strip(
                             );
                         }
                         let num = a.step(Step::Music).map_or(i + 1, |s| s.number(*i));
-                        let star = if current == Some(*i) { format!(" {}", icon::STAR) } else { String::new() };
-                        ui.painter().text(
-                            tr.left_top() + vec2(8.0, 6.0),
-                            Align2::LEFT_TOP,
-                            format!("v{num}{star}"),
-                            theme::medium(12.0),
-                            if sel { *TEXT } else { *TEXT2 },
-                        );
+                        let is_cur = current == Some(*i);
+                        let star = if is_cur { format!(" {}", icon::STAR) } else { String::new() };
+                        let vtext = format!("v{num}{star}");
+                        let vgalley = ui.painter().layout_no_wrap(vtext, theme::medium(12.0), if sel { *TEXT } else { *TEXT2 });
+                        let vpos = tr.left_top() + vec2(8.0, 6.0);
+                        let mark_x = vpos.x + vgalley.size().x + 5.0;
+                        ui.painter().galley(vpos, vgalley, if sel { *TEXT } else { *TEXT2 });
+
+                        let vs = a.version_stems(*i);
+                        let outdated_here = is_cur && song_stems.as_ref().is_some_and(|s| s.is_outdated());
+                        if vs.is_some() {
+                            ui.painter().text(
+                                pos2(mark_x, vpos.y),
+                                Align2::LEFT_TOP,
+                                icon::ARROWS_SPLIT,
+                                egui::FontId::proportional(11.5),
+                                if is_cur { *ACCENT } else { *TEXT2 },
+                            );
+                        } else if outdated_here {
+                            ui.painter().text(
+                                pos2(mark_x, vpos.y),
+                                Align2::LEFT_TOP,
+                                icon::WARNING,
+                                egui::FontId::proportional(11.5),
+                                *WARN,
+                            );
+                        }
                         if resp.clicked() {
                             super::show_music(studio, &a.id, Some(*i));
                         }
                         if resp.double_clicked() {
                             studio.music.player.load(path, true, 0.0);
                         }
-                        let resp = resp.on_hover_text("Click to show it, double-click to play it; right-click for more");
+                        let mut tip = String::from("Click to show it, double-click to play it; right-click for more");
+                        if let Some(vs) = vs {
+                            tip.push_str(&format!("\nSeparated audio: {} stems", vs.stems.len()));
+                        } else if outdated_here && let Some(artlab_core::StemsStatus::Outdated { from_number, .. }) = &song_stems {
+                            tip.push_str(&format!("\nSeparated audio is outdated (from v{from_number})"));
+                        }
+                        let resp = resp.on_hover_text(tip);
                         super::version_menu(studio, a, *i, path, &resp);
                     }
                 });

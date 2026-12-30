@@ -1110,7 +1110,7 @@ pub(crate) fn ask_delete(studio: &mut Studio, a: &Asset, version: Option<(Step, 
             (format!("{} v{n}", step.label()), users)
         }
     };
-    studio.delete_ask = Some(crate::state::DeleteAsk { asset: a.id.clone(), version, what, used_by, own_move: None });
+    studio.delete_ask = Some(crate::state::DeleteAsk { asset: a.id.clone(), version, what, used_by, own_move: None, stem: None });
 }
 
 /// Ask before moving one of the Library's own moves to the trash; `used_by` names the characters that play it now.
@@ -1121,6 +1121,23 @@ pub(crate) fn ask_delete_move(studio: &mut Studio, m: &artlab_core::moves::OwnMo
         what: format!("the move \"{}\"", m.label),
         used_by,
         own_move: Some(m.id.clone()),
+        stem: None,
+    });
+}
+
+/// Ask before moving one separated stem of a song version to the trash.
+pub(crate) fn ask_delete_stem(studio: &mut Studio, a: &Asset, unit: &str, version_number: usize, key: &str, label: &str) {
+    if studio.active_task(&a.id).is_some() {
+        studio.toast("This song is busy; wait for its run to finish (or cancel it) before deleting.", true);
+        return;
+    }
+    studio.delete_ask = Some(crate::state::DeleteAsk {
+        asset: a.id.clone(),
+        version: None,
+        what: format!("the {label} stem (v{version_number})"),
+        used_by: Vec::new(),
+        own_move: None,
+        stem: Some((unit.to_string(), key.to_string())),
     });
 }
 
@@ -1139,6 +1156,8 @@ fn delete_window(ctx: &egui::Context, studio: &mut Studio, viewer: &mut ViewerSt
             ui.label(theme::dim(
                 "It leaves the move list of every character. Its files go to the desktop trash, where you can restore them.",
             ));
+        } else if ask.stem.is_some() {
+            ui.label(theme::dim("Its file goes to the desktop trash, where you can restore it. The song and other stems stay."));
         } else if studio.assets.iter().any(|a| a.id == ask.asset && a.want == artlab_core::plan::Want::Record) && ask.version.is_none() {
             ui.label(theme::dim("The record and its covers go; its songs stay in the Gallery. You can restore it from the desktop trash."));
         } else if studio.assets.iter().any(|a| a.id == ask.asset && a.want == artlab_core::plan::Want::Film) && ask.version.is_none() {
@@ -1172,22 +1191,39 @@ fn delete_window(ctx: &egui::Context, studio: &mut Studio, viewer: &mut ViewerSt
     });
     if go {
         let lib = studio.runner.library();
-        let result = match (&ask.own_move, lib.load(&ask.asset), ask.version) {
-            (Some(id), _, _) => lib.delete_move(id).inspect(|_| {
+        let result = match (&ask.own_move, &ask.stem, lib.load(&ask.asset), ask.version) {
+            (Some(id), _, _, _) => lib.delete_move(id).inspect(|_| {
                 studio.own_moves = None;
                 for picked in studio.move_picks.values_mut() {
                     picked.retain(|p| p != id);
                 }
             }),
-            (None, Ok(mut a), Some((step, i))) => lib.delete_version(&mut a, step, i),
-            (None, Ok(_), None) => lib.delete_asset(&ask.asset).inspect(|_| {
+            (None, Some((unit, key)), Ok(mut a), _) => {
+                if let Some(rel) = a.stems.get(unit).and_then(|vs| vs.stems.iter().find(|e| e.key == *key)).map(|e| e.file.clone()) {
+                    let path = lib.abs(&a, &rel);
+                    if studio.music.player.has(&path) {
+                        studio.music.player.stop();
+                    }
+                }
+                lib.delete_version_stem(&mut a, unit, key).inspect(|_| {
+                    let map_key = (ask.asset.clone(), unit.clone());
+                    if let Some(picks) = studio.music.separate_mix.get_mut(&map_key) {
+                        picks.remove(key);
+                        if picks.is_empty() {
+                            studio.music.separate_mix.remove(&map_key);
+                        }
+                    }
+                })
+            }
+            (None, None, Ok(mut a), Some((step, i))) => lib.delete_version(&mut a, step, i),
+            (None, None, Ok(_), None) => lib.delete_asset(&ask.asset).inspect(|_| {
                 if studio.selected.as_deref() == Some(ask.asset.as_str()) {
                     studio.selected = None;
                     studio.edit = None;
                     viewer.show(None);
                 }
             }),
-            (None, Err(e), _) => Err(e),
+            (None, _, Err(e), _) => Err(e),
         };
         match result {
             Ok(()) => studio.toast(format!("Moved {} to the trash.", ask.what), false),
