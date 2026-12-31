@@ -487,7 +487,8 @@ fn shot_tab(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Context) {
             let sf = studio.video.films.info.clips[clip_idx].start_frame.clone();
             let ef = studio.video.films.info.clips[clip_idx].end_frame.clone();
 
-            ui.horizontal(|ui| {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
                 frame_slot(
                     ui,
                     studio,
@@ -598,14 +599,15 @@ fn shot_tab(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Context) {
         theme::card().show(ui, |ui| {
             let c = &mut studio.video.films.info.clips[clip_idx];
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut c.speaker).desired_width(82.0).hint_text("Speaker"));
-                egui::ComboBox::from_id_salt(("film-lang", &clip_id)).width(78.0).selected_text(&c.language).show_ui(ui, |ui| {
+                let speaker_w = (ui.available_width() - 96.0).max(90.0);
+                ui.add(egui::TextEdit::singleline(&mut c.speaker).desired_width(speaker_w).hint_text("Speaker"));
+                egui::ComboBox::from_id_salt(("film-lang", &clip_id)).width(84.0).selected_text(&c.language).show_ui(ui, |ui| {
                     for &l in SPOKEN {
                         ui.selectable_value(&mut c.language, l.to_string(), l);
                     }
                 });
-                ui.add(egui::TextEdit::singleline(&mut c.dialogue).desired_width(ui.available_width()).hint_text("Spoken line…"));
             });
+            ui.add(egui::TextEdit::singleline(&mut c.dialogue).desired_width(ui.available_width()).hint_text("Spoken line…"));
             ui.add(
                 egui::TextEdit::singleline(&mut c.sound_prompt)
                     .desired_width(ui.available_width())
@@ -722,79 +724,83 @@ fn frame_slot(
     adj_num: Option<usize>,
     adj_poster: Option<&std::path::Path>,
 ) {
+    let inner_w = (w - 14.0).max(80.0);
     egui::Frame::new().fill(*CARD).stroke(Stroke::new(1.0, *LINE)).corner_radius(9).inner_margin(Margin::same(6)).show(ui, |ui| {
-        ui.set_width(w - 14.0);
-        ui.label(RichText::new(if is_start { "Start (first frame)" } else { "End (last frame)" }).size(11.0).color(*TEXT2));
-        let ph = ((w - 14.0) * 9.0 / 16.0).clamp(52.0, 84.0);
-        let (rect, _) = ui.allocate_exact_size(vec2(w - 14.0, ph), Sense::hover());
-        ui.painter().rect_filled(rect, 6, *SIDE);
-        ui.painter().rect_stroke(rect, 6, Stroke::new(1.0, if src.is_some() { *ACCENT } else { *theme::EDGE }), StrokeKind::Inside);
-        let preview_path: Option<&std::path::Path> = match src {
-            Some(FrameSource::PrevLast) | Some(FrameSource::NextFirst) => adj_poster,
-            Some(FrameSource::File { path, .. }) => Some(path.as_path()),
-            None => None,
-        };
-        if let Some(t) = preview_path.and_then(|p| thumb(ctx, &mut studio.textures, p, 256)) {
-            crate::ui::picture_in(ui, &t, rect, false);
-        }
-        let caption = match src {
-            Some(FrameSource::PrevLast) => format!("Shot {} · last frame", adj_num.unwrap_or(1)),
-            Some(FrameSource::NextFirst) => format!("Shot {} · first frame", adj_num.unwrap_or(2)),
-            Some(FrameSource::File { label, .. }) => truncate(label, 18),
-            None => {
-                if is_start {
-                    "None (free start)".into()
-                } else {
-                    "Optional target".into()
-                }
+        ui.vertical(|ui| {
+            ui.set_width(inner_w);
+            ui.set_max_width(inner_w);
+            ui.label(RichText::new(if is_start { "Start (first frame)" } else { "End (last frame)" }).size(11.0).color(*TEXT2));
+            let ph = (inner_w * 9.0 / 16.0).clamp(52.0, 84.0);
+            let (rect, _) = ui.allocate_exact_size(vec2(inner_w, ph), Sense::hover());
+            ui.painter().rect_filled(rect, 6, *SIDE);
+            ui.painter().rect_stroke(rect, 6, Stroke::new(1.0, if src.is_some() { *ACCENT } else { *theme::EDGE }), StrokeKind::Inside);
+            let preview_path: Option<&std::path::Path> = match src {
+                Some(FrameSource::PrevLast) | Some(FrameSource::NextFirst) => adj_poster,
+                Some(FrameSource::File { path, .. }) => Some(path.as_path()),
+                None => None,
+            };
+            if let Some(t) = preview_path.and_then(|p| thumb(ctx, &mut studio.textures, p, 256)) {
+                crate::ui::picture_in(ui, &t, rect, false);
             }
-        };
-        let bg_r = egui::Rect::from_min_max(egui::pos2(rect.min.x + 2.0, rect.max.y - 18.0), rect.max - vec2(2.0, 2.0));
-        if src.is_some() {
-            ui.painter().rect_filled(bg_r, 4, theme::shade(190));
-            ui.painter().text(bg_r.center(), Align2::CENTER_CENTER, caption, FontId::proportional(10.0), theme::OVER);
-        } else {
-            ui.painter().text(rect.center(), Align2::CENTER_CENTER, caption, FontId::proportional(10.5), *TEXT3);
-        }
-
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
-            if let Some(n) = adj_num {
-                let linked =
-                    if is_start { matches!(src, Some(FrameSource::PrevLast)) } else { matches!(src, Some(FrameSource::NextFirst)) };
-                let lbl = if is_start { format!("← Shot {n}") } else { format!("Shot {n} →") };
-                let btn = egui::Button::new(RichText::new(lbl).size(10.5).color(if linked { *ACCENT } else { *TEXT2 })).fill(if linked {
-                    *PICKED
-                } else {
-                    *SIDE
-                });
-                if ui.add(btn).clicked() {
-                    let c = &mut studio.video.films.info.clips[clip_idx];
+            let caption = match src {
+                Some(FrameSource::PrevLast) => format!("Shot {} · last frame", adj_num.unwrap_or(1)),
+                Some(FrameSource::NextFirst) => format!("Shot {} · first frame", adj_num.unwrap_or(2)),
+                Some(FrameSource::File { label, .. }) => truncate(label, 18),
+                None => {
                     if is_start {
-                        c.start_frame = Some(FrameSource::PrevLast);
+                        "None (free start)".into()
                     } else {
-                        c.end_frame = Some(FrameSource::NextFirst);
+                        "Optional target".into()
                     }
                 }
+            };
+            let bg_r = egui::Rect::from_min_max(egui::pos2(rect.min.x + 2.0, rect.max.y - 18.0), rect.max - vec2(2.0, 2.0));
+            if src.is_some() {
+                ui.painter().rect_filled(bg_r, 4, theme::shade(190));
+                ui.painter().text(bg_r.center(), Align2::CENTER_CENTER, caption, FontId::proportional(10.0), theme::OVER);
+            } else {
+                ui.painter().text(rect.center(), Align2::CENTER_CENTER, caption, FontId::proportional(10.5), *TEXT3);
             }
-            if ui.small_button("Gallery").clicked() {
-                studio.video.films.picking = Some(FilmPick::Frame { clip_id: clip_id.to_string(), start: is_start });
-            }
-            if src.is_some()
-                && ui.add(egui::Button::new(RichText::new(icon::X).size(10.5).color(*TEXT3)).frame(false)).on_hover_text("Clear").clicked()
-            {
-                let c = &mut studio.video.films.info.clips[clip_idx];
-                if is_start {
-                    c.start_frame = None;
-                } else {
-                    c.end_frame = None;
+
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+                if let Some(n) = adj_num {
+                    let linked =
+                        if is_start { matches!(src, Some(FrameSource::PrevLast)) } else { matches!(src, Some(FrameSource::NextFirst)) };
+                    let lbl = if is_start { format!("← Shot {n}") } else { format!("Shot {n} →") };
+                    let btn = egui::Button::new(RichText::new(lbl).size(10.5).color(if linked { *ACCENT } else { *TEXT2 }))
+                        .fill(if linked { *PICKED } else { *SIDE });
+                    if ui.add(btn).clicked() {
+                        let c = &mut studio.video.films.info.clips[clip_idx];
+                        if is_start {
+                            c.start_frame = Some(FrameSource::PrevLast);
+                        } else {
+                            c.end_frame = Some(FrameSource::NextFirst);
+                        }
+                    }
                 }
+                if ui.small_button("Gallery").clicked() {
+                    studio.video.films.picking = Some(FilmPick::Frame { clip_id: clip_id.to_string(), start: is_start });
+                }
+                if src.is_some()
+                    && ui
+                        .add(egui::Button::new(RichText::new(icon::X).size(10.5).color(*TEXT3)).frame(false))
+                        .on_hover_text("Clear")
+                        .clicked()
+                {
+                    let c = &mut studio.video.films.info.clips[clip_idx];
+                    if is_start {
+                        c.start_frame = None;
+                    } else {
+                        c.end_frame = None;
+                    }
+                }
+            });
+            if ui.small_button(format!("{} From file…", icon::FOLDER_OPEN)).clicked() {
+                crate::ui::pick_file(studio, FilePurpose::FilmFrame { clip_id: clip_id.to_string(), start: is_start });
             }
         });
-        if ui.small_button(format!("{} From file…", icon::FOLDER_OPEN)).clicked() {
-            crate::ui::pick_file(studio, FilePurpose::FilmFrame { clip_id: clip_id.to_string(), start: is_start });
-        }
     });
 }
 

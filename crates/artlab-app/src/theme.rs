@@ -567,7 +567,7 @@ pub fn option_card(ui: &mut Ui, size: Vec2, selected: bool, enabled: bool, glyph
         (false, true) => (*TEXT, *TEXT3),
         (false, false) => (*TEXT3, *TEXT3),
     };
-    let p = ui.painter();
+    let p = ui.painter_at(rect.shrink2(vec2(6.0, 0.0)));
     p.text(rect.min + vec2(12.0, 16.0), Align2::LEFT_CENTER, format!("{glyph}  {title}"), medium(14.0), fg);
     p.text(rect.min + vec2(12.0, 35.0), Align2::LEFT_CENTER, sub, FontId::proportional(11.5), fg2);
     r

@@ -51,7 +51,7 @@ impl ShotGenMode {
     pub fn sub(self) -> &'static str {
         match self {
             Self::Text => "Words + film's shared look",
-            Self::Frames => "Pick a start and/or end picture",
+            Self::Frames => "Start and/or end picture",
             Self::References => "Same @cast, place & voice",
             Self::Continue => "Seamless continuation",
         }

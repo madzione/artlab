@@ -22,7 +22,7 @@ const MIN_STAGE_H: f32 = 140.0;
 const MIN_TIMELINE_H: f32 = 160.0;
 const TRACK_HEADER_W: f32 = 224.0;
 const RULER_H: f32 = 24.0;
-const STORY_TRACK_H: f32 = 74.0;
+const STORY_TRACK_H: f32 = 78.0;
 const NORMAL_TRACK_H: f32 = 58.0;
 const TOOLBAR_H: f32 = 36.0;
 
@@ -1151,7 +1151,9 @@ fn draw_track_headers(ui: &mut egui::Ui, studio: &mut Studio, area: Rect, scroll
 
         let inner = row_r.shrink2(vec2(8.0, 4.0));
         clip_ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+            ui.set_clip_rect(ui.clip_rect().intersect(row_r));
             ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
+            ui.spacing_mut().interact_size.y = 20.0;
             ui.horizontal(|ui| {
                 ui.label(RichText::new(&tr.code).font(theme::semibold(10.5)).color(if muted { *TEXT3 } else { *TEXT2 }));
                 let editing = studio.video.films.renaming_track.as_ref().is_some_and(|(id, _)| id == &tr.id);
@@ -1438,12 +1440,18 @@ fn mini_btn(ui: &mut egui::Ui, text: &str, active: bool, active_col: Color32) ->
 }
 
 fn timeline_toolbar(ui: &mut egui::Ui, studio: &mut Studio, r: Rect) {
+    let compact = r.width() < 760.0;
     ui.scope_builder(
         egui::UiBuilder::new().max_rect(r.shrink2(vec2(10.0, 4.0))).layout(egui::Layout::left_to_right(egui::Align::Center)),
         |ui| {
+            ui.set_clip_rect(ui.clip_rect().intersect(r));
+            if compact {
+                ui.spacing_mut().item_spacing.x = 4.0;
+            }
             let has_shots = !studio.video.films.info.story_shot_indices().is_empty();
+            let cont_lbl = if compact { "+ Continue" } else { "+ Continue scene" };
             if ui
-                .add(egui::Button::new(RichText::new("+ Continue scene").font(theme::medium(11.5)).color(*ACCENT)).fill(*PICKED))
+                .add(egui::Button::new(RichText::new(cont_lbl).font(theme::medium(11.5)).color(*ACCENT)).fill(*PICKED))
                 .on_hover_text("Append a shot that continues seamlessly from the last shot's final frame")
                 .clicked()
             {
@@ -1454,7 +1462,7 @@ fn timeline_toolbar(ui: &mut egui::Ui, studio: &mut Studio, r: Rect) {
                 keep(studio);
             }
             if ui
-                .small_button("+ Next shot")
+                .small_button(if compact { "+ Shot" } else { "+ Next shot" })
                 .on_hover_text("Append a fresh new shot using the film's look (does not start from the previous shot's last frame)")
                 .clicked()
             {
@@ -1463,7 +1471,11 @@ fn timeline_toolbar(ui: &mut egui::Ui, studio: &mut Studio, r: Rect) {
                 studio.video.films.tab = FilmTab::Shot;
                 keep(studio);
             }
-            if ui.small_button("+ Shot with @cast").clicked() {
+            if ui
+                .small_button(if compact { "+ @cast" } else { "+ Shot with @cast" })
+                .on_hover_text("Append a shot using the film's pinned @cast references")
+                .clicked()
+            {
                 let id = studio.video.films.info.add_planned_shot(ShotGenMode::References, None, "", 5.0);
                 select_single_clip(&mut studio.video.films, Some(id));
                 studio.video.films.tab = FilmTab::Shot;
@@ -1503,8 +1515,9 @@ fn timeline_toolbar(ui: &mut egui::Ui, studio: &mut Studio, r: Rect) {
             let can_group = sel_clips.len() >= 2;
             let can_ungroup =
                 sel_id.as_deref().is_some_and(|cid| studio.video.films.info.clips.iter().any(|c| c.id == cid && c.group_id.is_some()));
+            let grp_lbl = if compact { icon::LINK.to_string() } else { format!("{} Group", icon::LINK) };
             if ui
-                .add_enabled(can_group, egui::Button::new(RichText::new(format!("{} Group", icon::LINK)).size(11.0)))
+                .add_enabled(can_group, egui::Button::new(RichText::new(grp_lbl).size(11.0)))
                 .on_hover_text(if can_group {
                     "Group selected clips so they move and trim together (Ctrl+G)"
                 } else {
@@ -1516,8 +1529,9 @@ fn timeline_toolbar(ui: &mut egui::Ui, studio: &mut Studio, r: Rect) {
                 keep(studio);
                 studio.toast(format!("Grouped {} clips", sel_clips.len()), false);
             }
+            let ungrp_lbl = if compact { icon::LINK_BREAK.to_string() } else { format!("{} Ungroup", icon::LINK_BREAK) };
             if ui
-                .add_enabled(can_ungroup, egui::Button::new(RichText::new(format!("{} Ungroup", icon::LINK_BREAK)).size(11.0)))
+                .add_enabled(can_ungroup, egui::Button::new(RichText::new(ungrp_lbl).size(11.0)))
                 .on_hover_text("Ungroup the selected clip (Ctrl+Shift+G) so video and audio can move independently")
                 .clicked()
                 && let Some(cid) = &sel_id
@@ -1537,8 +1551,10 @@ fn timeline_toolbar(ui: &mut egui::Ui, studio: &mut Studio, r: Rect) {
                     let dur = studio.video.films.info.duration().max(10.0) as f32 + 4.0;
                     studio.video.films.px_per_sec = ((r.width() - TRACK_HEADER_W - 140.0) / dur).clamp(4.0, 80.0);
                 }
-                theme::slider(ui, &mut studio.video.films.px_per_sec, 4.0..=80.0, 74.0);
-                ui.label(theme::weak("Zoom"));
+                theme::slider(ui, &mut studio.video.films.px_per_sec, 4.0..=80.0, if compact { 58.0 } else { 74.0 });
+                if !compact {
+                    ui.label(theme::weak("Zoom"));
+                }
             });
         },
     );
