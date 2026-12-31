@@ -318,7 +318,7 @@ checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
 
 [[package]]
 name = "artlab"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "artlab-app",
@@ -334,7 +334,7 @@ dependencies = [
 
 [[package]]
 name = "artlab-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "artlab-core",
@@ -357,7 +357,7 @@ dependencies = [
 
 [[package]]
 name = "artlab-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -374,7 +374,7 @@ dependencies = [
 
 [[package]]
 name = "artlab-engines"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "artlab-core",
@@ -398,7 +398,7 @@ dependencies = [
 
 [[package]]
 name = "artlab-geo"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -421,7 +421,7 @@ dependencies = [
 
 [[package]]
 name = "artlab-pipeline"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "artlab-core",
@@ -441,7 +441,7 @@ dependencies = [
 
 [[package]]
 name = "artlab-xatlas"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cc",
 ]

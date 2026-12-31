@@ -97,8 +97,8 @@ Pixal3D builds the models).
 From a release archive:
 
 ```sh
-tar xf artlab-0.1.0-linux-x86_64.tar.zst
-cd artlab-0.1.0-linux-x86_64
+tar xf artlab-0.2.0-linux-x86_64.tar.zst
+cd artlab-0.2.0-linux-x86_64
 ./artlab                 # run it from here, or
 ./install.sh             # install it into ~/.local, with a menu entry
 ```
