@@ -42,13 +42,15 @@ model worked out the back by itself.
 
 ![Compose: the fox, the harbour and the drake become one scene](docs/images/compose.webp)
 
-*Compose* puts up to ten images into one scene and keeps the characters who they are. *Generate* also letters posters and covers. *Edit*
+*Compose* puts up to ten images into one scene and keeps the characters who they are. *Generate* also letters posters and covers, and can be guided by a rough sketch drawn right on the canvas. *Edit*
 follows marks drawn on the image, *Inpaint* redraws a painted area, *Extend* adds what is outside the frame, *Extract* takes persons,
 animals and objects out as images of their own, and *Finish* upscales or cuts out.
 
 | ![A travel poster with lettering](docs/images/generate.webp) | ![An edit steered by a drawn circle and arrow](docs/images/edit.webp) |
 |---|---|
 | Generate, lettering included | Edit: the airship and the lit lamp came from a circle, an arrow and one sentence |
+| ![Sketch-to-image: a rough drawing on the sketch pad](docs/images/sketch.webp) | ![The result: the airship, cottage and lighthouse painted from the sketch](docs/images/sketch-result.webp) |
+| Sketch to image: block out the layout on the pad … | … and let Qwen-Image 2.1 paint it in |
 | ![Inpaint: a painted area on the dock and a sentence](docs/images/inpaint.webp) | ![The result: a cat asleep on two trunks under a lamp](docs/images/inpaint-result.webp) |
 | Inpaint: paint an area, say what goes there … | … and only that area changes |
 | ![Extract: the fox, the drake and the parcels found by name and outlined](docs/images/extract.webp) | ![The result: three transparent images and the empty dock](docs/images/extract-result.webp) |
@@ -59,18 +61,27 @@ animals and objects out as images of their own, and *Finish* upscales or cuts ou
 ![An album with cover, five songs and one artist style](docs/images/record.webp)
 
 Songs with vocals or instrumentals up to 10 minutes, in one artist style per single, EP or album. The prompt helper suggests songs and writes the
-lyrics, the Image studio draws the cover, and *Finish* trims, loops without a seam and sets the loudness.
+lyrics, the Image studio draws the cover, *Separate* splits any song or audio file into six stems plus an instrumental, *Voice* designs new reusable
+voices or converts a song's singing voice and mixes it back with the accompaniment, and *Finish* trims, loops without a seam and sets the loudness.
+
+| ![Six-stem separation: vocals, drums, bass, guitar, piano and other stems](docs/images/separate.webp) | ![Voice designer and singing voice conversion with saved voices and stems](docs/images/voice.webp) |
+|---|---|
+| Separate: six stems in one pass, playable and ready to remix | Voice: design a singer from words, or convert a song's vocals |
 
 ## Video: clips with sound
 
 <p align="center"><img src="docs/images/flight.webp" width="100%" alt="The fox flies the hover-scooter through the clouds into the sunset"></p>
 
 *The image from the top of this page, set in motion.* Clips are made from words, from a start or end image, or from references: characters, places, sounds. With speech, ambience and music; edit, extend,
-upscale and finish the clips afterwards.
+upscale and finish the clips afterwards, or cut them together into multi-shot *Films* with a shared look, pinned cast references, multiple video and audio tracks and a final render.
 
 | ![A clip made from an image, with a spoken line](docs/images/video.webp) | ![A clip made from two references](docs/images/references.webp) |
 |---|---|
 | An image starts to move, and speaks | References: this drake, that lighthouse |
+
+![Films: a multi-shot Windward Isles film with pinned cast, transitions and multi-track audio](docs/images/film.webp)
+
+*Films:* chain generated shots with a shared look and `@cast`, layer cutaways, clip sound and Music studio scores on a multi-track timeline, and render to MP4 or WebM.
 
 ## In every studio
 
@@ -79,7 +90,7 @@ upscale and finish the clips afterwards.
 | A local language model improves wording, and looks at the result to change it | Dark, light, or as the system |
 
 - **Nothing leaves your machine.** No account, no cloud; hidden assets can be encrypted with a password.
-- **Every try is kept** as a version, with the words and settings that made it.
+- **Every try is kept** as a version, with the words and settings that made it — split versions into assets of their own, move them between assets, or merge assets together.
 - **Time estimates** come from your own past runs.
 - **Everything also works from the command line.**
 
@@ -132,7 +143,7 @@ cargo build --release -p artlab     # needs Rust 1.90+
 | [AutoRemesher](https://github.com/huxingyi/autoremesher) | game-ready quads |
 | [skin-tokens.cpp](https://github.com/localai-org/skin-tokens.cpp), [kimodo.cpp](https://github.com/localai-org/kimodo.cpp) | rig; new moves for humanoids from a sentence |
 | [sam3.cpp](https://github.com/PABannier/sam3.cpp) | finds persons and objects in an image, to take them out ([SAM 3](docs/image-studio.md#extract)) |
-| [audio.cpp](https://github.com/0xShug0/audio.cpp) | music (ACE Music V1 Flash) |
+| [audio.cpp](https://github.com/0xShug0/audio.cpp) | music (ACE Music V1 Flash), six-stem separation (BS-RoFormer-SW), voice design (Qwen3-TTS) and singing voice conversion (SoulX-Singer) |
 
 Unwrapping uses vendored [xatlas](https://github.com/jpcy/xatlas); remeshing, baking, retargeting, loops and loudness are Rust. Also part of artlab:
 [FFmpeg](https://ffmpeg.org) (GPL as built, a separate program) for video and sound files, and

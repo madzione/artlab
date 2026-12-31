@@ -19,7 +19,7 @@ artlab and run on Vulkan. Only models are downloaded.
 | [kimodo.cpp](https://github.com/localai-org/kimodo.cpp) | moves for humanoids | Apache-2.0 | [moves](rig-and-moves.md#new-moves-from-a-sentence) |
 | unimate.cpp, artlab's port | moves for any skeleton | Apache-2.0; UniMate is MIT | [moves](rig-and-moves.md#any-shape) |
 | [sam3.cpp](https://github.com/PABannier/sam3.cpp), patched for Vulkan, with a front end of artlab's | finds things in a picture | MIT | [image](image-studio.md#extract) |
-| [audio.cpp](https://github.com/0xShug0/audio.cpp) | music | Apache-2.0 | [music](music-studio.md) |
+| [audio.cpp](https://github.com/0xShug0/audio.cpp) | music, stem separation, voice design and singing voice conversion | Apache-2.0 | [music](music-studio.md) |
 
 [FFmpeg](https://ffmpeg.org) (GPL as built, with x264) and [gocryptfs](https://github.com/rfjakob/gocryptfs) (MIT) are built and shipped the same way.
 

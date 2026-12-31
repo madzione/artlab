@@ -20,16 +20,16 @@ What artlab does, how it does it, and which alternatives were tried or considere
 
 | | |
 |---|---|
-| [Image studio](image-studio.md) | Generate, Edit, Inpaint, Compose, Extend, Extract, Finish |
-| [Music studio](music-studio.md) | songs, records, finishing |
-| [Video studio](video-studio.md) | clips with sound, edits, upscaling |
+| [Image studio](image-studio.md) | Generate (text and sketch), Edit, Inpaint, Compose, Extend, Extract, Finish |
+| [Music studio](music-studio.md) | songs, records, six-stem separation, voice design and conversion, finishing |
+| [Video studio](video-studio.md) | clips with sound, Films, edits, upscaling |
 | [Prompt helper](prompt-helper.md) | the local language model behind the prompts |
 
 **The program**
 
 | | |
 |---|---|
-| [The studio's interface](studio-ui.md) | layout, themes, run times |
+| [The studio's interface](studio-ui.md) | layout, merging and splitting, themes, run times |
 | [Setup and model sets](setup-and-models.md) | models, sets, your own files |
 | [Hidden assets](hidden-assets.md) | hiding and encryption |
 | [Architecture](architecture.md) | crates, how a run works, where new things belong |
