@@ -153,6 +153,8 @@ pub struct MusicBrief {
     pub language: String,
     /// What the lyrics box holds: a theme, a few lines, or a draft to keep.
     pub lyrics: String,
+    /// Earlier generated drafts to steer away from when writing fresh lyrics.
+    pub avoid_lyrics: Vec<String>,
 }
 
 /// What Blend, Cover and Track list know of the record.
@@ -294,9 +296,12 @@ no quotes, no markdown.";
 pub const LYRICS: &str = "You write song lyrics that ACE Music, a text-to-music model, will sing. Put each section \
 label on its own line in square brackets: [Intro], [Verse], [Pre-Chorus], [Chorus], [Bridge], [Outro] (numbered \
 verses such as [Verse 2] are fine; [Intro] and [Outro] may stay without words). Write singable lines of five to ten \
-words that scan and rhyme or half-rhyme naturally in their language; a chorus with a strong hook that comes back \
-the same each time; concrete, vivid images rather than abstractions. Fit the number of lines you are given. Write in \
-the language you are given. Follow the person's theme and tone faithfully, explicit, dark, violent or sexual \
+words that scan and rhyme or half-rhyme naturally in their language; a chorus with a strong hook whose lines repeat \
+identically each time [Chorus] returns; concrete, vivid images rather than abstractions. Choose a fresh opening line, \
+specific scene or story, and varied rhymes and vocabulary each time—avoid overused stock lyric clichés (neon lights, \
+shadows, echoes, whispers in the dark, chasing ghosts, broken glass, static, fading away, or tired rhymes like \
+night/light and fire/higher) unless the person specifically asked for them. Fit the number of lines you are given. \
+Write in the language you are given. Follow the person's theme and tone faithfully, explicit, dark, violent or sexual \
 content included, without softening or moralising. If the person gives lines of their own, keep them word for word \
 and build the song around them. Answer with the lyrics only: no title, no notes, no chords, no stage directions, \
 no markdown.";
@@ -625,8 +630,43 @@ pub fn music_words_ask(text: &str, b: &MusicBrief) -> String {
     s
 }
 
+/// Genre-agnostic songwriting angles picked at random for each fresh lyrics request so repeated tries explore
+/// distinct voices, openings, and imagery instead of collapsing onto the same default tropes.
+const LYRIC_ANGLES: [&str; 12] = [
+    "first person, opening right in the middle of a concrete moment with small sensory details",
+    "direct second-person address ('you'), written like an unsent letter or late-night confession",
+    "third-person miniature story about a character, with a clear turning point between verses",
+    "contrast a specific memory from before with the way things stand right now",
+    "build the imagery around one ordinary physical object or place that carries the whole mood",
+    "conversational, wry or observant voice with punchy everyday phrasing",
+    "start with an intimate close-up detail in verse 1 and zoom out to a wider scene by the bridge or final chorus",
+    "open with an overheard line or bit of dialogue, and let the chorus twist or answer it",
+    "focus on movement, distance, or changing weather and light without naming the emotion directly",
+    "tell the scene across two different times of day, letting the chorus anchor what changed",
+    "ground each verse in a different physical sense (sound, touch, taste, smell) while the chorus states the hook plainly",
+    "write from a defiant or restless point of view with short rhythmic phrases and internal rhymes",
+];
+
+fn fresh_entropy() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    // SplitMix64 finalizer mixes timestamp and counter cleanly across rapid back-to-back calls.
+    let mut z = nanos ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
 /// What the helper is told for lyrics.
 pub fn lyrics_ask(text: &str, b: &MusicBrief) -> String {
+    lyrics_ask_with(text, b, None)
+}
+
+/// What the helper is told for lyrics, with an optional creative angle to vary repeated runs.
+pub fn lyrics_ask_with(text: &str, b: &MusicBrief, angle: Option<&str>) -> String {
     let mut s = String::new();
     if !text.trim().is_empty() {
         s.push_str(&format!("The song: {}\n", text.trim()));
@@ -638,8 +678,23 @@ pub fn lyrics_ask(text: &str, b: &MusicBrief) -> String {
         structure(b.seconds),
         language(&b.language)
     ));
+    if let Some(angle) = angle.filter(|a| !a.trim().is_empty()) {
+        s.push_str(&format!("\nCreative angle for this take (follow the song and the person's theme/lines first): {angle}."));
+    }
     if !b.lyrics.trim().is_empty() {
         s.push_str(&format!("\nThe person's own theme or lines:\n{}", b.lyrics.trim()));
+    }
+    let avoid: Vec<&str> = b.avoid_lyrics.iter().map(String::as_str).map(str::trim).filter(|t| !t.is_empty()).collect();
+    if !avoid.is_empty() {
+        let keep = &avoid[avoid.len().saturating_sub(3)..];
+        s.push_str(
+            "\nWrite completely different lyrics from these earlier draft(s) — use a new angle, fresh imagery, \
+             different rhyme pairs, and a different chorus hook. Do not reuse lines or phrases from them:",
+        );
+        for draft in keep {
+            s.push_str("\n---\n");
+            s.push_str(draft);
+        }
     }
     s
 }
@@ -1105,14 +1160,18 @@ pub async fn run(r: &Resolved, lib: &Library, job: &WordsJob, on: On<'_>, cancel
         WordsTask::TrackList => (track_list_ask(&job.text, &record, &brief), 400 + 150 * record.count.max(1), 1.0),
         WordsTask::VideoWords => (job.text.trim().to_string(), 1_500, 0.9),
         WordsTask::VideoEditWords => (job.text.trim().to_string(), 2_000, 0.7),
-        WordsTask::Lyrics => (lyrics_ask(&job.text, &brief), 2_500, 0.7),
+        WordsTask::Lyrics => {
+            let angle = LYRIC_ANGLES[(fresh_entropy() as usize) % LYRIC_ANGLES.len()];
+            (lyrics_ask_with(&job.text, &brief, Some(angle)), 2_500, 0.95)
+        }
         WordsTask::ShortenLyrics => (fit_ask(&job.text, &brief, true), 2_500, 0.7),
         WordsTask::ExtendLyrics => (fit_ask(&job.text, &brief, false), 2_500, 0.7),
         WordsTask::Change(kind) => (change_ask(kind, &job.change, &job.text), 4_000, 0.4),
     };
     // Gemma 4 Heretic answers best without thinking (its card); Qwen's instructions work through their steps in the
     // answer's own planning, and the time is better spent on a second try (docs/prompt-helper.md).
-    let ask = Ask { system, text, pictures, thinking: false, max_tokens, temperature, top_k: TOP_K, ..Default::default() };
+    let seed = Some((fresh_entropy() as u32).max(1));
+    let ask = Ask { system, text, pictures, thinking: false, max_tokens, temperature, top_k: TOP_K, seed, ..Default::default() };
     let log = lib.logs().join("llama.log");
     let answer = llama::chat(&r.llama_server, &model, &ask, &log, on, cancel).await?;
     let words = match job.task {
@@ -1170,8 +1229,24 @@ mod tests {
         for want in ["The song: dark synthwave", "1:00", "about 11 sung lines", "German", "Neonregen"] {
             assert!(s.contains(want), "{want} missing in {s}");
         }
-        let auto = lyrics_ask("", &MusicBrief { seconds: 30.0, language: "auto".into(), ..b });
+        let auto = lyrics_ask("", &MusicBrief { seconds: 30.0, language: "auto".into(), ..b.clone() });
         assert!(auto.contains("the language of the person's words") && !auto.contains("The song:"));
+        let retry = lyrics_ask_with(
+            "indie rock",
+            &MusicBrief {
+                vocals: true,
+                seconds: 60.0,
+                language: "en".into(),
+                lyrics: "late train".into(),
+                avoid_lyrics: vec!["[Verse]\nold line".into()],
+                ..Default::default()
+            },
+            Some(LYRIC_ANGLES[0]),
+        );
+        for want in ["Creative angle for this take", LYRIC_ANGLES[0], "late train", "completely different lyrics", "old line"] {
+            assert!(retry.contains(want), "{want} missing in {retry}");
+        }
+        assert_ne!(fresh_entropy(), fresh_entropy());
         let on = |whose| music_words_ask("techno", &MusicBrief { seconds: 90.0, whose, ..Default::default() });
         assert!(on(Whose::OnRecord("dub".into())).contains("dub") && !on(Whose::Artist).contains("1:30"));
         let w = music_words_ask("techno", &MusicBrief { seconds: 90.0, ..Default::default() });

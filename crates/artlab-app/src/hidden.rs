@@ -159,6 +159,7 @@ fn in_use(studio: &Studio, a: &Asset) -> bool {
         || p.form.sketch.base.as_deref().is_some_and(file)
         || p.form.draft.as_ref().is_some_and(|d| words(&d.prompt) || d.sketch.base.as_deref().is_some_and(file))
         || m.form.draft.as_ref().is_some_and(|d| words(&d.words))
+        || m.form.lyrics_draft.as_ref().is_some_and(|d| words(&d.theme))
         || v.form.draft.as_ref().is_some_and(|d| words(&d.words))
 }
 

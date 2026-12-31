@@ -517,8 +517,18 @@ mod tests {
         assert_eq!(s.pics.form.prompt, "a wolf");
 
         // A helper still writing for the box is stopped: its answer would fill it again. One for another tool goes on.
-        let helper =
-            |target| Some(Helper { task: 9999, target, before: String::new(), done: false, change: false, note: None, video: None });
+        let helper = |target| {
+            Some(Helper {
+                task: 9999,
+                target,
+                before: String::new(),
+                done: false,
+                change: false,
+                lyrics_write: false,
+                note: None,
+                video: None,
+            })
+        };
         s.helper = helper(HelperFor::Lyrics);
         start_over(&mut s, &ctx, What::All);
         assert!(s.helper.is_some());

@@ -410,6 +410,8 @@ pub struct Helper {
     pub done: bool,
     /// Change wording (docs/prompt-helper.md#your-own-instructions): the answer only replaces the words.
     pub change: bool,
+    /// True when this run is Music › Generate "Write lyrics" (not Shorten, Extend, or Change wording).
+    pub lyrics_write: bool,
     /// Change wording from the result: what the helper saw in it and took for the wish.
     pub note: Option<String>,
     /// Video's spoken lines, sound, music and length before it (the answer has them in its words), for Undo.

@@ -15,15 +15,36 @@ use crate::state::{HelperFor, Studio};
 use crate::theme::{self, ACCENT, BG, LINE, TEXT, TEXT2, TEXT3, WARN, icon};
 use crate::ui::random_seed;
 
-/// Starting points for game music (a chip fills the description).
+/// Starting points for music styles (a chip fills the description).
 pub const STARTERS: [(&str, &str); 6] = [
-    ("Battle", "epic orchestral battle music, pounding taiko drums, brass stabs, fast strings, 150 BPM, heroic and tense"),
-    ("Town", "peaceful medieval town theme, acoustic guitar, flute and light hand percussion, warm and friendly, 95 BPM"),
-    ("Dungeon", "dark ambient dungeon music, low drones, distant metallic hits, slow pulse, eerie and sparse"),
-    ("Menu", "calm fantasy main menu theme, soft piano and strings, gentle choir pads, slow and wistful"),
-    ("Chiptune", "upbeat 8-bit chiptune level music, square wave lead, punchy arpeggios, noise drums, 140 BPM"),
-    ("Synthwave", "retro synthwave driving music, analog bass, gated drums, bright lead synth, 110 BPM, night city"),
+    ("Indie Rock", "upbeat indie rock, jangly electric guitars, driving bassline, crisp acoustic drums, bright and anthemic, 128 BPM"),
+    ("Pop", "modern synth-pop, catchy electric piano hook, tight funky bass, punchy drums, shimmering pads, polished and upbeat, 118 BPM"),
+    ("Hip Hop", "mellow boom-bap hip hop, warm Rhodes electric piano, jazzy guitar chords, swinging snare, deep bassline, 88 BPM"),
+    (
+        "Jazz",
+        "late-night cool jazz quartet, smoky tenor saxophone, walking upright bass, brushed drums, rich piano voicings, relaxed swing, 98 BPM",
+    ),
+    (
+        "Folk",
+        "intimate acoustic folk, fingerpicked steel-string guitar, warm cello harmonies, soft brushed snare, heartfelt and organic, 92 BPM",
+    ),
+    (
+        "Electronic",
+        "melodic deep house, warm analog synth chords, four-on-the-floor kick, rolling bassline, crisp hi-hats, uplifting groove, 124 BPM",
+    ),
 ];
+
+/// Tracks helper-written (or loaded) lyrics so clicking "Write lyrics" again writes a fresh take from the user's
+/// original theme instead of locking in the previous draft word-for-word.
+#[derive(Clone, Default)]
+pub struct LyricsDraft {
+    /// The user's original theme or lines before the helper wrote into the box (empty if started blank).
+    pub theme: String,
+    /// The exact lyrics text last produced or loaded; if the user edits `GenerateForm::lyrics`, this stops matching.
+    pub generated: String,
+    /// Earlier drafts from this sequence, passed to the helper so it avoids repeating them.
+    pub avoid: Vec<String>,
+}
 
 /// Section tags the lyrics box offers (ACE Music reads them as song structure).
 pub const SECTIONS: [&str; 6] = ["Intro", "Verse", "Pre-Chorus", "Chorus", "Bridge", "Outro"];
@@ -50,6 +71,8 @@ pub struct GenerateForm {
     pub words: String,
     pub vocals: bool,
     pub lyrics: String,
+    /// Tracks helper-written or loaded lyrics so pressing "Write lyrics" again produces a fresh draft.
+    pub lyrics_draft: Option<LyricsDraft>,
     pub language: String,
     pub seconds: f32,
     pub tries: u32,
@@ -81,6 +104,7 @@ impl Default for GenerateForm {
             words: String::new(),
             vocals: false,
             lyrics: String::new(),
+            lyrics_draft: None,
             language: "auto".into(),
             seconds: 30.0,
             tries: 1,
@@ -125,25 +149,30 @@ impl GenerateForm {
                 blend_open: false,
                 words: String::new(),
                 lyrics: String::new(),
+                lyrics_draft: None,
                 loaded: None,
                 draft: None,
                 ..old
             },
-            What::Settings => Self {
-                as_version: old.as_version,
-                name: old.name,
-                record: old.record,
-                style: old.style,
-                joined: old.joined,
-                blend: old.blend,
-                blend_of: old.blend_of,
-                words: old.words,
-                vocals: old.vocals && !old.lyrics.trim().is_empty(),
-                lyrics: old.lyrics,
-                loaded: old.loaded,
-                draft: old.draft,
-                ..fresh
-            },
+            What::Settings => {
+                let keep_lyrics = old.vocals && !old.lyrics.trim().is_empty();
+                Self {
+                    as_version: old.as_version,
+                    name: old.name,
+                    record: old.record,
+                    style: old.style,
+                    joined: old.joined,
+                    blend: old.blend,
+                    blend_of: old.blend_of,
+                    words: old.words,
+                    vocals: keep_lyrics,
+                    lyrics: old.lyrics,
+                    lyrics_draft: keep_lyrics.then_some(old.lyrics_draft).flatten(),
+                    loaded: old.loaded,
+                    draft: old.draft,
+                    ..fresh
+                }
+            }
         };
     }
 
@@ -200,6 +229,8 @@ impl GenerateForm {
             self.blend.clear();
         }
         self.lyrics = job.lyrics.clone();
+        self.lyrics_draft =
+            (!job.lyrics.trim().is_empty()).then(|| LyricsDraft { theme: String::new(), generated: job.lyrics.clone(), avoid: Vec::new() });
         self.language = job.language.clone();
         self.seconds = job.seconds;
         self.steps = job.steps;
@@ -214,6 +245,56 @@ impl GenerateForm {
     /// Lyrics asked for but none written.
     fn missing_lyrics(&self) -> bool {
         self.vocals && self.lyrics.trim().is_empty()
+    }
+
+    /// Whether the lyrics box currently holds an unedited helper-written (or loaded) draft.
+    pub fn lyrics_is_draft(&self) -> bool {
+        self.lyrics_draft.as_ref().is_some_and(|d| d.generated == self.lyrics)
+    }
+
+    /// What "Write lyrics" sends as `(theme_or_lines, avoid_lyrics)`: when the box holds an unedited previous draft,
+    /// reuse the original theme and pass prior drafts to avoid instead of locking the previous lyrics in word-for-word.
+    pub fn lyrics_request(&self) -> (String, Vec<String>) {
+        if let Some(d) = self.lyrics_draft.as_ref().filter(|d| d.generated == self.lyrics) {
+            let mut avoid = d.avoid.clone();
+            if !d.generated.trim().is_empty() && !avoid.iter().any(|x| x == &d.generated) {
+                avoid.push(d.generated.clone());
+            }
+            if avoid.len() > 3 {
+                avoid.drain(..avoid.len() - 3);
+            }
+            (d.theme.clone(), avoid)
+        } else {
+            (self.lyrics.clone(), Vec::new())
+        }
+    }
+
+    /// Remember that `generated` was written by the helper over `before`.
+    pub fn record_generated_lyrics(&mut self, before: &str, generated: &str) {
+        if let Some(d) = self.lyrics_draft.as_mut().filter(|d| d.generated == before) {
+            if !before.trim().is_empty() && !d.avoid.iter().any(|x| x == before) {
+                d.avoid.push(before.to_string());
+                if d.avoid.len() > 3 {
+                    d.avoid.drain(..d.avoid.len() - 3);
+                }
+            }
+            d.generated = generated.to_string();
+        } else {
+            self.lyrics_draft = Some(LyricsDraft { theme: before.to_string(), generated: generated.to_string(), avoid: Vec::new() });
+        }
+    }
+
+    /// Keep `lyrics_draft` consistent when Undo restores `restored`.
+    pub fn undo_lyrics_draft(&mut self, restored: &str) {
+        let Some(d) = self.lyrics_draft.as_mut() else { return };
+        if restored == d.theme {
+            self.lyrics_draft = None;
+        } else if d.avoid.last().is_some_and(|prev| prev == restored) {
+            d.avoid.pop();
+            d.generated = restored.to_string();
+        } else {
+            self.lyrics_draft = None;
+        }
     }
 }
 
@@ -260,7 +341,12 @@ fn form(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Context) {
         theme::text_box(ui, &mut f.words, "What is its own: e.g. a slow ballad at 72 BPM, felt piano and a distant choir, no drums", 4);
     } else {
         theme::section(ui, "Description");
-        theme::text_box(ui, &mut f.words, "e.g. heroic orchestral theme for a mountain village, horns and strings, 90 BPM, hopeful", 4);
+        theme::text_box(
+            ui,
+            &mut f.words,
+            "e.g. warm indie rock in D major, jangly electric guitars, driving bass, crisp drums, 124 BPM, nostalgic",
+            4,
+        );
         ui.horizontal_wrapped(|ui| {
             for (name, words) in STARTERS {
                 if theme::chip(ui, name, f.words == words).on_hover_text(words).clicked() {
@@ -281,7 +367,7 @@ fn form(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Context) {
     theme::segmented(ui, &mut f.vocals, &[(false, "Instrumental", "no singing"), (true, "With vocals", "your lyrics")]);
     if f.vocals {
         ui.add_space(4.0);
-        theme::text_box(ui, &mut f.lyrics, "[Verse]\nOver the hills the lanterns glow\n[Chorus]\n…", 7);
+        theme::text_box(ui, &mut f.lyrics, "[Verse]\nTwo coffee cups left on the windowsill\n[Chorus]\n…", 7);
         ui.horizontal_wrapped(|ui| {
             for s in SECTIONS {
                 if theme::chip(ui, &format!("[{s}]"), false).on_hover_text("Add this section at the end").clicked() {

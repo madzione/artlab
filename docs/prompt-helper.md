@@ -18,8 +18,7 @@ Each answer replaces the text, with Undo. On the command line: `image|music|vide
 One `llama-server` per request, on the shared GPU queue, so it never competes with a drawing model for memory. A request takes 5 to 15 seconds, about three of
 them for loading.
 
-The helper answers **without thinking**. With it, a description took 96 s instead of 10 and was no better. Lyrics run at temperature 0.7: at 1.0 the chorus
-changed between its two appearances.
+The helper answers **without thinking**. With it, a description took 96 s instead of 10 and was no better. Writing new lyrics runs at temperature 0.95 with a fresh random seed and a varied songwriting angle (while *Shorten* and *Extend* stay at 0.7); pressing *Write lyrics* again keeps your original theme and steers away from earlier drafts instead of echoing them.
 
 For pictures it follows Qwen's own rewriting instructions (Qwen Research License), with artlab's additions: keep what was asked for, answer in the
 language of the request, and spell edits out. For video it writes the labelled form the video model was trained on.

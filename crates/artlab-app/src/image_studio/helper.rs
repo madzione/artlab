@@ -110,7 +110,10 @@ pub(crate) fn answer(studio: &mut Studio, h: &Helper, w: Words) {
     if target == HelperFor::TrackList {
         return studio.music.records.list.answer(w.songs);
     }
-    set_words(studio, target, w.text);
+    set_words(studio, target, w.text.clone());
+    if h.lyrics_write {
+        studio.music.form.record_generated_lyrics(&h.before, &w.text);
+    }
     if h.change {
         return;
     }
@@ -156,10 +159,11 @@ pub(crate) fn start(studio: &mut Studio, target: HelperFor, mut job: WordsJob) {
         job.instruction = job.task.wording().and_then(|t| studio.instructions.pick(t, &loras_on(studio, target)).text());
     }
     let change = matches!(job.task, WordsTask::Change(_) | WordsTask::ChangeSeen(_));
+    let lyrics_write = job.task == WordsTask::Lyrics;
     let id = studio.runner.words(job);
     let f = &studio.video.form;
     let video = (target == HelperFor::VideoWords).then(|| (f.lines.clone(), f.sound.clone(), f.music.clone(), f.seconds));
-    studio.helper = Some(Helper { task: id, target, before, done: false, change, note: None, video });
+    studio.helper = Some(Helper { task: id, target, before, done: false, change, lyrics_write, note: None, video });
 }
 
 fn job(task: WordsTask, text: String, pictures: Vec<PathBuf>) -> WordsJob {
@@ -242,7 +246,8 @@ fn improve_inputs(studio: &mut Studio, target: HelperFor) -> Option<WordsJob> {
             let whose = crate::music_studio::song_style(studio).map_or(Whose::Song, Whose::OnRecord);
             let sung = crate::music_studio::read_by_model(studio, true);
             let f = &studio.music.form;
-            let music = MusicBrief { whose, vocals: f.vocals, seconds: f.seconds, language: f.language.clone(), lyrics: f.lyrics.clone() };
+            let (lyrics, avoid_lyrics) = if target == HelperFor::Lyrics { f.lyrics_request() } else { (f.lyrics.clone(), Vec::new()) };
+            let music = MusicBrief { whose, vocals: f.vocals, seconds: f.seconds, language: f.language.clone(), lyrics, avoid_lyrics };
             let (task, text) =
                 if target == HelperFor::Lyrics { (WordsTask::Lyrics, sung) } else { (WordsTask::MusicWords, f.words.trim().to_string()) };
             Some(WordsJob { task, text, music: Some(music), ..Default::default() })
@@ -428,6 +433,9 @@ pub(crate) fn row(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Context, t
                 HelperFor::VideoNext => {
                     "Writes what happens next in MiniMax H3's own form, moment by moment, in the same shot; it looks at the clip's last frame and knows what the clip was made from"
                 }
+                HelperFor::Lyrics if studio.music.form.lyrics_is_draft() => {
+                    "Writes a fresh set of lyrics instead of the current draft, keeping your original theme"
+                }
                 HelperFor::Lyrics => {
                     "Writes lyrics with sections, sized to the length and in the language picked; anything here is kept as the theme or as your own lines"
                 }
@@ -530,6 +538,9 @@ pub(crate) fn row(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Context, t
 
 /// The words before the helper's answer, and in Video what the answer took over: lines, sound, music, length.
 fn undo(studio: &mut Studio, h: Helper) {
+    if h.lyrics_write {
+        studio.music.form.undo_lyrics_draft(&h.before);
+    }
     set_words(studio, h.target, h.before);
     if let Some(v) = h.video {
         let f = &mut studio.video.form;
@@ -912,7 +923,16 @@ mod tests {
         let f = &mut s.video.form;
         (f.words, f.lines, f.sound, f.music, f.seconds) = ("a fox".into(), vec![line], "wind".into(), "harp".into(), 8.0);
         let video = Some((f.lines.clone(), f.sound.clone(), f.music.clone(), f.seconds));
-        let h = Helper { task: 9999, target: HelperFor::VideoWords, before: "a fox".into(), done: true, change: false, note: None, video };
+        let h = Helper {
+            task: 9999,
+            target: HelperFor::VideoWords,
+            before: "a fox".into(),
+            done: true,
+            change: false,
+            lyrics_write: false,
+            note: None,
+            video,
+        };
         answer(&mut s, &h, Words { text: "integrated_multimodal_description: …".into(), length: Some(3.8), ..Default::default() });
         let f = &s.video.form;
         assert!(f.lines.is_empty() && f.sound.is_empty() && f.music.is_empty());
@@ -947,6 +967,7 @@ mod tests {
             before: "a golden buckle".into(),
             done: true,
             change: false,
+            lyrics_write: false,
             note: None,
             video: None,
         };
@@ -954,5 +975,71 @@ mod tests {
         assert_eq!(s.pics.inpaint.sentence, "an ornate golden belt buckle");
         undo(&mut s, h);
         assert_eq!(s.pics.inpaint.sentence, "a golden buckle");
+    }
+
+    #[test]
+    fn writing_lyrics_again_reuses_original_theme_and_avoids_previous_drafts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = crate::state::tests::studio_in(dir.path());
+        s.music.form.words = "warm indie rock, 124 BPM".into();
+        s.music.form.vocals = true;
+        s.music.form.lyrics = "missing the last train".into();
+
+        // First write sends the user's theme and no avoided drafts.
+        let first = improve_inputs(&mut s, HelperFor::Lyrics).unwrap();
+        let b1 = first.music.unwrap();
+        assert_eq!(b1.lyrics, "missing the last train");
+        assert!(b1.avoid_lyrics.is_empty());
+
+        let draft1 = "[Verse]\nPlatform lights buzz low\n[Chorus]\nWatch the red tail fade";
+        let h1 = Helper {
+            task: 1,
+            target: HelperFor::Lyrics,
+            before: "missing the last train".into(),
+            done: true,
+            change: false,
+            lyrics_write: true,
+            note: None,
+            video: None,
+        };
+        answer(&mut s, &h1, Words { text: draft1.into(), ..Default::default() });
+        assert_eq!(s.music.form.lyrics, draft1);
+        assert!(s.music.form.lyrics_is_draft());
+
+        // Second write keeps the original theme and asks to avoid draft1 instead of echoing draft1 word-for-word.
+        let second = improve_inputs(&mut s, HelperFor::Lyrics).unwrap();
+        let b2 = second.music.unwrap();
+        assert_eq!(b2.lyrics, "missing the last train");
+        assert_eq!(b2.avoid_lyrics, vec![draft1.to_string()]);
+
+        let draft2 = "[Verse]\nTicket crumpled in my coat\n[Chorus]\nWalk the whole way back";
+        let h2 = Helper {
+            task: 2,
+            target: HelperFor::Lyrics,
+            before: draft1.into(),
+            done: true,
+            change: false,
+            lyrics_write: true,
+            note: None,
+            video: None,
+        };
+        answer(&mut s, &h2, Words { text: draft2.into(), ..Default::default() });
+        let third = improve_inputs(&mut s, HelperFor::Lyrics).unwrap();
+        let b3 = third.music.unwrap();
+        assert_eq!(b3.lyrics, "missing the last train");
+        assert_eq!(b3.avoid_lyrics, vec![draft1.to_string(), draft2.to_string()]);
+
+        // Undo steps back to draft1 while still recognizing it as a draft.
+        undo(&mut s, h2);
+        assert_eq!(s.music.form.lyrics, draft1);
+        assert!(s.music.form.lyrics_is_draft());
+
+        // Hand-editing the lyrics box treats the edited text as the user's own lines again.
+        s.music.form.lyrics = "a brand new theme".into();
+        assert!(!s.music.form.lyrics_is_draft());
+        let fourth = improve_inputs(&mut s, HelperFor::Lyrics).unwrap();
+        let b4 = fourth.music.unwrap();
+        assert_eq!(b4.lyrics, "a brand new theme");
+        assert!(b4.avoid_lyrics.is_empty());
     }
 }
