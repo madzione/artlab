@@ -42,7 +42,13 @@ fn extras(m: SetModel) -> &'static [&'static WeightSet] {
             &catalog::MINIMAX_H3_REGEN2K,
             &catalog::RELAYVSR,
         ],
-        SetModel::AceMusic => &[&catalog::ACE_MUSIC, &catalog::BS_ROFORMER_SW, &catalog::MUSIC_CAPTIONER],
+        SetModel::AceMusic => &[
+            &catalog::ACE_MUSIC,
+            &catalog::BS_ROFORMER_SW,
+            &catalog::SOULX_SINGER_SVC,
+            &catalog::QWEN3_TTS_VOICEDESIGN,
+            &catalog::MUSIC_CAPTIONER,
+        ],
         SetModel::Helper => &[&catalog::HELPER],
     }
 }

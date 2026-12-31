@@ -3,6 +3,7 @@
 mod cli;
 mod film_cli;
 mod record_cli;
+mod voice_cli;
 
 use clap::Parser;
 

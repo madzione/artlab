@@ -81,7 +81,9 @@ fn header(ui: &mut egui::Ui, studio: &mut Studio, a: &Asset, file: Option<&(usiz
     ui.scope_builder(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
         if let Some((i, path)) = file {
             let rec = studio.meta.record(path);
-            let job = rec.as_ref().and_then(|r| MusicJob::from_record(&r.settings));
+            let orig = rec.as_ref().map(|r| super::origin_record(studio, path, r));
+            let vc = rec.as_ref().and_then(|r| super::voice_convert_info(&r.settings));
+            let job = orig.as_ref().and_then(|r| MusicJob::from_record(&r.settings));
             if theme::icon_button(ui, icon::ARROW_SQUARE_OUT, false, "Open the file").clicked() {
                 crate::ui::open_path(path);
             }
@@ -107,12 +109,31 @@ fn header(ui: &mut egui::Ui, studio: &mut Studio, a: &Asset, file: Option<&(usiz
                 studio.music.separate.show_source = false;
                 studio.music.tool = MusicTool::Separate;
             }
+            if studio.music.tool != MusicTool::Voice
+                && stems_status.is_some()
+                && theme::icon_button(
+                    ui,
+                    icon::MICROPHONE,
+                    false,
+                    "Convert this song's singing voice with SoulX-Singer SVC",
+                )
+                .clicked()
+            {
+                super::voice::open_convert(studio);
+            }
+            if let Some(vc) = &vc {
+                let label = format!("{}  {}", icon::MICROPHONE, crate::ui::truncate(&vc.voice_name, 18));
+                let tip = format!("Voice converted to {} ({}). Click to open Voice.", vc.voice_name, vc.detail());
+                if theme::pill(ui, &label, *TEXT, *LINE).on_hover_text(tip).clicked() {
+                    super::voice::open_convert(studio);
+                }
+            }
             if let Some(st) = &stems_status {
                 let (label, fg, stroke, tip) = match st {
                     artlab_core::StemsStatus::Current { count, number, .. } => (
                         format!("{}  {count} stems", icon::ARROWS_SPLIT),
                         *TEXT,
-                        *ACCENT,
+                        *LINE,
                         format!("v{number} has {count} separated stems. Click to view and play them."),
                     ),
                     artlab_core::StemsStatus::Outdated { from_number, current_number, count, .. } => (
@@ -124,11 +145,7 @@ fn header(ui: &mut egui::Ui, studio: &mut Studio, a: &Asset, file: Option<&(usiz
                         ),
                     ),
                 };
-                let b = egui::Button::new(egui::RichText::new(label).font(theme::medium(11.5)).color(fg))
-                    .fill(*CARD)
-                    .stroke(Stroke::new(1.0, stroke))
-                    .corner_radius(12);
-                if ui.add(b).on_hover_text(tip).clicked() {
+                if theme::pill(ui, &label, fg, stroke).on_hover_text(tip).clicked() {
                     studio.music.separate.external = None;
                     studio.music.separate.show_source = false;
                     studio.music.tool = MusicTool::Separate;
@@ -376,16 +393,37 @@ fn transport(ui: &mut egui::Ui, studio: &mut Studio, path: &Path, r: Rect) {
     });
 }
 
-/// The description and lyrics the version was made from.
+/// The description and lyrics the version was made from, plus voice-conversion details when applicable.
 fn words(ui: &mut egui::Ui, studio: &mut Studio, path: &Path, r: Rect) {
     if r.height() < 30.0 {
         return;
     }
     let Some(rec) = studio.meta.record(path) else { return };
-    let s = &rec.settings;
+    let vc = super::voice_convert_info(&rec.settings);
+    let orig = super::origin_record(studio, path, &rec);
+    let s = &orig.settings;
     ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| {
         egui::ScrollArea::vertical().id_salt("music-words").auto_shrink([false, false]).show(ui, |ui| {
             ui.set_width(ui.available_width());
+            if let Some(vc) = &vc {
+                egui::Frame::new()
+                    .fill(*CARD)
+                    .corner_radius(8)
+                    .stroke(Stroke::new(1.0, *LINE))
+                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(egui::RichText::new(icon::MICROPHONE).size(13.0).color(*TEXT2));
+                            let kind = if vc.mixed { "Voice converted" } else { "Vocals converted" };
+                            ui.label(egui::RichText::new(kind).font(theme::semibold(12.5)).color(*TEXT));
+                            ui.label(egui::RichText::new("→").size(12.0).color(*TEXT3));
+                            ui.label(egui::RichText::new(&vc.voice_name).font(theme::semibold(12.5)).color(*TEXT));
+                            ui.label(theme::weak(format!("· {}", vc.detail())));
+                        });
+                    });
+                ui.add_space(10.0);
+            }
             let part = |k: &str| s[k].as_str().map(str::trim).filter(|w| !w.is_empty());
             if let (Some(style), Some(own)) = (part("style"), part("song_words")) {
                 // Made for a record: what is the artist's, what is the song's, and what became of them.
@@ -401,7 +439,7 @@ fn words(ui: &mut egui::Ui, studio: &mut Studio, path: &Path, r: Rect) {
                 {
                     one("What ACE Music read (blended)", w);
                 }
-            } else if let Some(w) = s["words"].as_str() {
+            } else if let Some(w) = part("words") {
                 ui.label(egui::RichText::new("Description").size(11.5).color(*TEXT3));
                 ui.add(egui::Label::new(egui::RichText::new(w).size(13.0).color(*TEXT)).wrap());
                 ui.add_space(8.0);
@@ -414,7 +452,14 @@ fn words(ui: &mut egui::Ui, studio: &mut Studio, path: &Path, r: Rect) {
                     ui.add(egui::Label::new(egui::RichText::new(l).size(12.5).color(*TEXT2)).wrap());
                 }
                 None => {
-                    ui.label(egui::RichText::new("Instrumental").size(11.5).color(*TEXT3));
+                    let is_instrumental = vc.is_none()
+                        && match s["instrumental"].as_bool() {
+                            Some(b) => b,
+                            None => matches!(s["tool"].as_str(), None | Some("generate" | "finish")),
+                        };
+                    if is_instrumental {
+                        ui.label(egui::RichText::new("Instrumental").size(11.5).color(*TEXT3));
+                    }
                 }
             }
         });
@@ -520,13 +565,34 @@ pub(super) fn versions_strip(
                         }
                         let num = a.step(Step::Music).map_or(i + 1, |s| s.number(*i));
                         let is_cur = current == Some(*i);
-                        let star = if is_cur { format!(" {}", icon::STAR) } else { String::new() };
-                        let vtext = format!("v{num}{star}");
-                        let vgalley = ui.painter().layout_no_wrap(vtext, theme::medium(12.0), if sel { *TEXT } else { *TEXT2 });
+                        let vcol = if sel { *TEXT } else { *TEXT2 };
+                        let vgalley = ui.painter().layout_no_wrap(format!("v{num}"), theme::medium(12.0), vcol);
                         let vpos = tr.left_top() + vec2(8.0, 6.0);
-                        let mark_x = vpos.x + vgalley.size().x + 5.0;
-                        ui.painter().galley(vpos, vgalley, if sel { *TEXT } else { *TEXT2 });
+                        let mut mark_x = vpos.x + vgalley.size().x + 5.0;
+                        ui.painter().galley(vpos, vgalley, vcol);
 
+                        if is_cur {
+                            ui.painter().text(
+                                pos2(mark_x, vpos.y),
+                                Align2::LEFT_TOP,
+                                icon::STAR,
+                                egui::FontId::proportional(11.5),
+                                *ACCENT,
+                            );
+                            mark_x += 14.0;
+                        }
+
+                        let vc = studio.meta.record(path).and_then(|r| super::voice_convert_info(&r.settings));
+                        if vc.is_some() {
+                            ui.painter().text(
+                                pos2(mark_x, vpos.y),
+                                Align2::LEFT_TOP,
+                                icon::MICROPHONE,
+                                egui::FontId::proportional(11.5),
+                                *TEXT2,
+                            );
+                            mark_x += 14.0;
+                        }
                         let vs = a.version_stems(*i);
                         let outdated_here = is_cur && song_stems.as_ref().is_some_and(|s| s.is_outdated());
                         if vs.is_some() {
@@ -535,7 +601,7 @@ pub(super) fn versions_strip(
                                 Align2::LEFT_TOP,
                                 icon::ARROWS_SPLIT,
                                 egui::FontId::proportional(11.5),
-                                if is_cur { *ACCENT } else { *TEXT2 },
+                                *TEXT2,
                             );
                         } else if outdated_here {
                             ui.painter().text(
@@ -553,6 +619,9 @@ pub(super) fn versions_strip(
                             studio.music.player.load(path, true, 0.0);
                         }
                         let mut tip = String::from("Click to show it, double-click to play it; right-click for more");
+                        if let Some(vc) = &vc {
+                            tip.push_str(&format!("\nVoice converted: {} ({})", vc.voice_name, vc.detail()));
+                        }
                         if let Some(vs) = vs {
                             tip.push_str(&format!("\nSeparated audio: {} stems", vs.stems.len()));
                         } else if outdated_here && let Some(artlab_core::StemsStatus::Outdated { from_number, .. }) = &song_stems {

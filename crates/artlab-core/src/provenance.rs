@@ -232,6 +232,22 @@ pub fn licence_of(component: &str) -> Option<Licence> {
                 "The upstream BS-RoFormer-SW checkpoint does not state a weights licence. Check rights before commercial use; separated stems also carry the rights of the source audio.",
             ),
         ),
+        // Voice conversion in the Music studio: SoulX-Singer SVC (docs/music-studio.md#voice-conversion).
+        "soulx-singer-svc" => lic(
+            "SoulX-Singer SVC (Soul AI Lab; bundles Whisper-base MIT and RMVPE MIT; audio.cpp GGUF)",
+            "Apache-2.0",
+            "https://huggingface.co/Soul-AILab/SoulX-Singer",
+            CommercialClear,
+            Some("Commercial use allowed under Apache-2.0; do not imitate real singers without consent."),
+        ),
+        // Voice designer in the Music studio: Qwen3-TTS 12Hz 1.7B VoiceDesign (docs/music-studio.md#voice-designer).
+        "qwen3-tts-voicedesign" => lic(
+            "Qwen3-TTS 12Hz 1.7B VoiceDesign (Qwen / Alibaba Group; audio.cpp GGUF)",
+            "Apache-2.0",
+            "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
+            CommercialClear,
+            Some("Commercial use allowed under Apache-2.0."),
+        ),
         // Finish in the Music studio: trim, fades, loop, loudness (docs/music-studio.md).
         "artlab-sound" => lic("artlab's own sound finishing (trim, fades, loop, loudness)", "Apache-2.0", "", CommercialClear, None),
         // docs/video-studio.md#before-you-use-it-the-licence.
@@ -314,6 +330,8 @@ const KEYS: &[&str] = &[
     "ace-music-v1-flash",
     "audio.cpp",
     "bs-roformer-sw",
+    "soulx-singer-svc",
+    "qwen3-tts-voicedesign",
     "artlab-sound",
     "minimax-h3",
     "ffmpeg",

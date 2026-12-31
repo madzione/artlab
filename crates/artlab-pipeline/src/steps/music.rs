@@ -243,10 +243,36 @@ fn info(name: &str, words: &str) -> Vec<(&'static str, String)> {
     ]
 }
 
+/// Read the provenance record of `song_wav`, following `from_unit` (up to 4 hops) if an older
+/// `voice_convert` version didn't carry forward `words`/`lyrics`/`style`.
+pub fn origin_record(song_wav: &Path) -> Option<Record> {
+    let mut cur = Record::read(song_wav)?;
+    let mut cur_path = song_wav.to_path_buf();
+    for _ in 0..4 {
+        let has_origin = cur.settings["words"].as_str().is_some_and(|w| !w.trim().is_empty())
+            || cur.settings["lyrics"].as_str().is_some_and(|l| !l.trim().is_empty());
+        if has_origin || cur.settings["tool"].as_str() != Some("voice_convert") {
+            return Some(cur);
+        }
+        let Some(unit) = cur.settings["from_unit"].as_str().filter(|u| artlab_core::Library::valid_id(u)) else {
+            return Some(cur);
+        };
+        let Some(parent) = cur_path.parent() else { return Some(cur) };
+        let next_path = parent.join(format!("{unit}.wav"));
+        if next_path == cur_path {
+            return Some(cur);
+        }
+        let Some(next) = Record::read(&next_path) else { return Some(cur) };
+        cur = next;
+        cur_path = next_path;
+    }
+    Some(cur)
+}
+
 /// The settings of a song's version in use, and the words that are its own (without an artist style).
 pub fn own_words(lib: &Library, song: &Asset) -> (serde_json::Value, String) {
     let settings =
-        song.current(Step::Music).and_then(|rel| Record::read(&lib.abs(song, rel))).map(|r| r.settings).unwrap_or(serde_json::Value::Null);
+        song.current(Step::Music).and_then(|rel| origin_record(&lib.abs(song, rel))).map(|r| r.settings).unwrap_or(serde_json::Value::Null);
     let own = [&settings["song_words"], &settings["words"]].into_iter().find_map(|v| v.as_str().filter(|s| !s.trim().is_empty()));
     let own = own.unwrap_or(&song.description).to_string();
     (settings, own)
@@ -505,5 +531,49 @@ mod tests {
         let job = MusicJob::from_record(&rec.settings).unwrap();
         assert_eq!((job.words.as_str(), job.seed, job.steps), ("a calm harp", Some(5), 15));
         assert!(finish(&lib, &a.id, 0, &FinishMusic::default()).is_err(), "nothing to do");
+    }
+
+    #[test]
+    fn origin_record_follows_legacy_voice_convert_from_unit() {
+        let dir = tempfile::tempdir().unwrap();
+        let m1 = dir.path().join("music-1.wav");
+        let m2 = dir.path().join("music-2.wav");
+        tone(1.0).write(&m1, 16, &[]).unwrap();
+        tone(1.0).write(&m2, 16, &[]).unwrap();
+        Record::new(
+            "music",
+            "audio.cpp audiocpp_cli",
+            FileRef::of(&m1).unwrap(),
+            &["ace-music-v1-flash"],
+            serde_json::json!({
+                "tool": "generate",
+                "words": "acoustic folk ballad",
+                "lyrics": "[Verse]\nOld roads lead home",
+                "instrumental": false,
+                "seed": 11,
+                "steps": 15,
+            }),
+        )
+        .write()
+        .unwrap();
+        Record::new(
+            "music",
+            "audio.cpp audiocpp_cli",
+            FileRef::of(&m2).unwrap(),
+            &["soulx-singer-svc"],
+            serde_json::json!({
+                "tool": "voice_convert",
+                "voice_name": "Warm Alto",
+                "from_unit": "music-1",
+                "mixed": true,
+            }),
+        )
+        .write()
+        .unwrap();
+
+        let orig = origin_record(&m2).expect("origin record resolved via from_unit");
+        assert_eq!(orig.settings["words"], "acoustic folk ballad");
+        assert_eq!(orig.settings["lyrics"], "[Verse]\nOld roads lead home");
+        assert_eq!(orig.settings["instrumental"], false);
     }
 }

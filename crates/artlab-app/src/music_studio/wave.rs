@@ -84,6 +84,10 @@ impl Waves {
     pub fn clear(&mut self) {
         self.map.clear();
     }
+
+    pub fn forget(&mut self, path: &Path) {
+        self.map.remove(path);
+    }
 }
 
 /// Draw `peaks` into `r`: columns left of `played` (0..1) in `on`, the rest in `off`.

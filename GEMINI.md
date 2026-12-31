@@ -106,7 +106,7 @@ CLI entry point (`./target/release/artlab --help` for full flags):
 - **Core / Setup:** `status`, `settings`, `install <id>`, `sets [list|new|use|rename|delete|file|recipe]`, `wording [list|show]`, `list [--hidden]`, `times [--clear]`
 - **3D studio:** `create`, `run <asset> picture|cutout|back|model|split|game-ready|rig`, `turn`, `brush`, `fix`, `skin`, `straighten`, `use-side`, `mirror`, `labels`, `moves`, `new-move`, `delete-move`, `delete`
 - **Image studio:** `image generate|edit|inpaint|compose|extend|extract|upscale|cutout|redraw|words|describe`
-- **Music studio:** `music generate|rename|separate|import|finish|save|describe|words|lyrics`, `record new|list|show|edit|add|remove|move|again|suggest|make|cover|use-cover|save`
+- **Music studio:** `music generate|rename|separate|voice|convert|import|finish|save|describe|words|lyrics`, `record new|list|show|edit|add|remove|move|again|suggest|make|cover|use-cover|save`
 - **Video studio:** `video generate|refs|edit|extend|import|upscale|finish|save|words|describe`
 - **Helper & Vault:** `change`, `hide`, `unhide`, `--hidden <cmd>`, `encrypt [on|off|password|recover]`
 

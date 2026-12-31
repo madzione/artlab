@@ -352,6 +352,21 @@ impl Library {
         self.shared().join(".work").join("sketch")
     }
 
+    /// Where saved voices are written: in the encrypted folder while creating hidden work, else `<library>/voices`.
+    pub fn voices_root(&self) -> PathBuf {
+        self.shared().join(crate::voices::VOICES_DIR)
+    }
+
+    /// The encrypted vault's `voices/` folder when the vault is currently open.
+    pub fn vault_voices_root(&self) -> Option<PathBuf> {
+        self.open_vault().map(|v| v.path().join(crate::voices::VOICES_DIR))
+    }
+
+    /// Move a library-owned path to the appropriate trash (vault trash when inside the vault, else desktop/fallback).
+    pub fn discard_path(&self, path: &Path) -> Result<PathBuf> {
+        self.discard(path)
+    }
+
     fn discard(&self, path: &Path) -> Result<PathBuf> {
         // Hidden assets never go to the desktop trash, which isn't encrypted.
         if let Some(v) = self.open_vault().filter(|v| path.starts_with(v.path())) {

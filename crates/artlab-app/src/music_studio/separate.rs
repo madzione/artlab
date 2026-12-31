@@ -20,7 +20,7 @@ use crate::state::{FilePurpose, Mode, Studio, TaskState, TaskView};
 use crate::theme::{self, ACCENT, BG, CARD, CARD_HI, LINE, PANEL, TEXT, TEXT2, TEXT3, THINGS, WARN, icon};
 
 /// Colour for a stem key, using the theme-safe `THINGS` palette.
-fn stem_colour(key: &str) -> Color32 {
+pub(super) fn stem_colour(key: &str) -> Color32 {
     match key {
         "vocals" => THINGS[0],
         "drums" => THINGS[1],
@@ -524,15 +524,8 @@ pub(super) fn stage(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Context,
                 }
             }
             StemsStatus::Outdated { from_number, count, .. } => {
-                let b = egui::Button::new(
-                    RichText::new(format!("{}  View outdated stems (v{from_number} · {count})", icon::WARNING))
-                        .font(theme::medium(12.0))
-                        .color(*WARN),
-                )
-                .fill(*CARD)
-                .stroke(Stroke::new(1.0, theme::faded(*WARN, 0.7)))
-                .corner_radius(12);
-                if ui.add(b).clicked() {
+                let lbl = format!("{}  View outdated stems (v{from_number} · {count})", icon::WARNING);
+                if theme::pill(ui, &lbl, *WARN, theme::faded(*WARN, 0.7)).clicked() {
                     studio.music.separate.show_source = false;
                 }
             }
@@ -570,6 +563,12 @@ fn stems_header(ui: &mut egui::Ui, studio: &mut Studio, a: &Asset, status: Optio
     let card_count = vs.map_or(0, |v| v.stems.len());
     let mut save_all: Option<Vec<(PathBuf, String)>> = None;
     let mut do_mix = false;
+    let mut open_voice = false;
+    let vc = status
+        .and_then(|st| a.step(Step::Music)?.versions.get(st.version()))
+        .map(|rel| studio.runner.library().abs(a, rel))
+        .and_then(|p| studio.meta.record(&p))
+        .and_then(|r| super::voice_convert_info(&r.settings));
 
     ui.scope_builder(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
         ui.label(theme::bold(&title, 15.0));
@@ -590,6 +589,13 @@ fn stems_header(ui: &mut egui::Ui, studio: &mut Studio, a: &Asset, status: Optio
                             );
                         });
                 }
+            }
+        }
+        if let Some(vc) = &vc {
+            let label = format!("{}  {}", icon::MICROPHONE, crate::ui::truncate(&vc.voice_name, 18));
+            let tip = format!("Voice converted to {} ({}). Click to open Voice.", vc.voice_name, vc.detail());
+            if theme::pill(ui, &label, *TEXT, *LINE).on_hover_text(tip).clicked() {
+                open_voice = true;
             }
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -617,6 +623,9 @@ fn stems_header(ui: &mut egui::Ui, studio: &mut Studio, a: &Asset, status: Optio
         });
     });
 
+    if open_voice {
+        super::voice::open_convert(studio);
+    }
     if let Some(items) = save_all {
         crate::ui::pick_file(studio, FilePurpose::SaveStems(items));
     }
@@ -684,6 +693,8 @@ fn stems_body(
     let mut save_one: Option<(PathBuf, String)> = None;
     let mut delete_one: Option<(String, String)> = None;
     let mut toggle_mix: Vec<(String, bool)> = Vec::new();
+    let mut capture_voice: Option<PathBuf> = None;
+    let mut go_convert = false;
     let base_file = sanitize(&a.name);
 
     ui.scope_builder(egui::UiBuilder::new().max_rect(list_r), |ui| {
@@ -744,6 +755,21 @@ fn stems_body(
                                     .clicked()
                                 {
                                     promote_stem = Some((entry.label.clone(), file.clone()));
+                                }
+                                if entry.key == "vocals" {
+                                    if theme::icon_button(
+                                        ui,
+                                        icon::MICROPHONE,
+                                        false,
+                                        "Convert this song's singing voice (SoulX-Singer SVC)",
+                                    )
+                                    .clicked()
+                                    {
+                                        go_convert = true;
+                                    }
+                                    if theme::icon_button(ui, icon::PLUS, false, "Save these vocals as a reusable Voice").clicked() {
+                                        capture_voice = Some(file.clone());
+                                    }
                                 }
                                 let mut inc = picks_snapshot.contains(&entry.key);
                                 if ui
@@ -814,6 +840,12 @@ fn stems_body(
     }
     if let Some((key, label)) = delete_one {
         crate::ui::ask_delete_stem(studio, a, &unit, st.from_number(), &key, &label);
+    }
+    if let Some(vp) = capture_voice {
+        super::voice::capture_vocals_stem(studio, a, &unit, &vp);
+    }
+    if go_convert {
+        super::voice::open_convert(studio);
     }
 }
 

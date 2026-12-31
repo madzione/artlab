@@ -1,7 +1,7 @@
 # Music studio
 
-Songs and instrumentals with [ACE Music](https://acemusic.ai) V1 Flash, records to put them on, stem separation, and tools to finish them. Four tools in the rail: **Generate**,
-**Records**, **Separate** and **Finish**.
+Songs and instrumentals with [ACE Music](https://acemusic.ai) V1 Flash, records to put them on, stem separation, voice design & singing voice conversion, and tools to finish them. Five tools in the rail: **Generate**,
+**Records**, **Separate**, **Voice** and **Finish**.
 
 ## Generate
 
@@ -53,6 +53,25 @@ Six-stem voice and instrument separation with **BS-RoFormer-SW** (`music separat
 - **Overlap (`bs_roformer.num_overlap`):** 4 (Best, package default), 2 (Fast, ~2× faster) or 1 (Draft, single pass).
 - **Engine and weights:** runs in the same `audiocpp_cli` (`--task sep --family bs_roformer`) on Vulkan. Setup › Music offers [audio-cpp/audio.cpp-gguf](https://huggingface.co/audio-cpp/audio.cpp-gguf)'s Q8_0 GGUF (188 MB; upstream validation measured 0.999995 waveform cosine against F32), or artlab auto-discovers a `bs-roformer-sw-*.gguf` file placed in *My models*. The upstream BS-RoFormer-SW checkpoint does not declare a weights licence; separated stems record this in their provenance alongside the source audio's licences.
 
+## Voice conversion
+
+Zero-shot singing voice conversion with **SoulX-Singer SVC** (`music convert <song-or-vocals> --voice <voice-or-file> [--vocals-only] [--pitch-shift 0] [--vocal-gain 0] [--steps 32]`).
+
+- **Requires separated vocals:** works on any separated song in the Gallery (at least its `vocals` stem from **Separate**), or any isolated vocals audio file on disk. If the open song isn't separated yet, the panel links directly to Separate.
+- **Target voice:** pick any saved reusable **Voice** (created in the Voice designer or imported from an audio sample), any existing audio/video file on disk (+ optional transcript/notes), or another separated song's `vocals` stem. SoulX-Singer SVC converts purely from audio — no transcript is required. Reference audio is converted to 24 kHz mono and capped at 25 s (within Whisper's 30 s encoder window).
+- **Output and remix:** by default, the converted vocals (24 kHz mono from SoulX-Singer) are resampled to match the accompaniment, auto-levelled to match the original vocals' loudness (plus any **Vocal level** offset), mixed with the song's accompaniment (`instrumental` or summed non-vocal stems), and saved as a **new song version** with its separated stems (`<unit>-stems/` holding the converted vocals + copied accompaniment stems) attached. Switching **Mix with accompaniment** off (or `--vocals-only`) saves converted vocals only. Original song details (description, artist style, lyrics, language, ACE Music settings and licences) carry forward onto the converted version, and voice-converted versions are marked with a microphone indicator in the player header, details view, Versions strip and tab, Gallery cards, Separate, Records, and `artlab list`.
+- **Stage playback and stems:** the Voice stage includes a full interactive waveform and transport bar (play/pause, skip back, active track indicator, live time, loop, volume), all separated stems with seekable waveforms and position-synced A/B switching between the full mix and individual stems, the saved voices library, and the song's Versions strip for comparing original and converted takes.
+- **Pitch:** quick key-safe octave chips (`−12`, `0`, `+12`) keep vocals in key with the accompaniment; a `−24..+24` semitone slider and optional **Auto pitch shift** (median pitch matching when shift is 0; best for vocals-only) are also available.
+- **Engine and weights:** runs in `audiocpp_cli` (`--task svc --family soulx_singer`) on Vulkan. Setup › Music offers [audio-cpp/SoulX-Singer-GGUF](https://huggingface.co/audio-cpp/SoulX-Singer-GGUF)'s self-contained Q8_0 GGUF (1.59 GB; Apache-2.0, bundling Whisper-base MIT and RMVPE MIT), or artlab auto-discovers `soulx-singer-svc-*.gguf` in *My models*.
+
+## Voice designer
+
+Create and manage reusable voices (`music voice design|import|list|rename|delete`) stored under `<library>/voices/<id>/` (or inside the encrypted vault when created while hidden assets are shown):
+
+- **Design from a description:** **Qwen3-TTS 12Hz 1.7B VoiceDesign** (`--task vdes --family qwen3_tts`, Vulkan) synthesizes a 24 kHz mono voice sample from a natural-language voice description (`--instruct`), a sample phrase (`--text`), and an optional language across 10 languages (English, German, French, Spanish, Italian, Portuguese, Russian, Chinese, Japanese, Korean). Setup › Music offers [audio-cpp/audio.cpp-gguf](https://huggingface.co/audio-cpp/audio.cpp-gguf)'s Q8_0 GGUF (2.82 GB; Apache-2.0), or artlab auto-discovers `qwen3-tts-12hz-1.7b-voicedesign-*.gguf` in *My models*.
+- **Import existing audio samples:** bring in any audio/video file on disk (WAV, FLAC, MP3, OGG, Opus, M4A, AAC, AIFF…) or capture a song's separated `vocals` stem directly as a reusable Voice, with optional transcript text and notes stored in `voice.json`.
+- **Audition and reuse:** saved voices show waveforms in the Voice stage with click/drag seek, inline rename, transcript/notes editing, regeneration with a new seed (for designed voices), and one-click selection as the target voice for **Convert**.
+
 ## Finish
 
 Plain signal processing in Rust, no model (`music finish <song>`): trim, fades, a **seamless loop** for games (the end is cross-faded into the start) and
@@ -81,6 +100,12 @@ artlab writes "AI-generated with ACE Music v1 Flash" into each WAV.
 | **HTDemucs 6-stem** | also supported by audio.cpp, but BS-RoFormer-SW separates vocals and instruments more cleanly |
 | **Standalone `BSRoformer.cpp` or ONNX Runtime** | would add another C++ engine or runtime; `audio.cpp` already ships with artlab and runs `bs_roformer` on Vulkan with F32-accumulating Flash Attention |
 | **F32 BS-RoFormer-SW weights (699 MB)** | Q8_0 (188 MB) is nearly 4× smaller and faster with 0.999995 waveform cosine against F32; an F32 file in *My models* is still auto-discovered |
+| **Seed-VC (`v1_svc`)** for singing voice conversion | also in `audio.cpp` with 44.1 kHz BigVGAN, but upstream is archived read-only, GPL-3.0 licensed, and speech-VC origin rather than singing-first |
+| **Vevo2 (`style_preserved_svc`)** for singing voice conversion | also in `audio.cpp` (~3.2 GB Q8_0) with strong prosody disentanglement, but weights are CC-BY-NC-ND-4.0 (non-commercial, no derivatives) |
+| **RVC** for singing voice conversion | high timbre accuracy once trained, but requires 10+ minutes of training data per voice and cannot run zero-shot from a designed voice or short sample |
+| **YingMusic-Singer-Plus** | also in `audio.cpp`, but targets lyric replacement rather than audio-only SVC, adds an eSpeak-ng dependency, and carries a restricted codec licence |
+| **MOSS-VoiceGenerator** for Voice designer | Apache-2.0 and expressive in `audio.cpp`, but ~5.7 GB (BF16 backbone; F16 produces NaN), supports only English and Chinese, and has ~2% empty text-mode starts |
+| **OmniVoice** for Voice designer | 600+ languages in `audio.cpp`, but pre-trained weights are CC-BY-NC (non-commercial) |
 | **`audiocpp_server`** | would save four seconds per song and could play while composing, but keeps a second model on the card |
 | **F16 or Q4 weights** | Q8 is the engine's advice for ACE Music: Q4 lost two of eight lyric lines |
 | **MP3** | needs LAME in the FFmpeg build; FLAC and Opus cover saving |
@@ -91,3 +116,4 @@ artlab writes "AI-generated with ACE Music v1 Flash" into each WAV.
 - A song can end earlier than asked. The player and the record use the real length.
 - Neither the FLAC nor the Opus export has cross-fades between songs.
 - BS-RoFormer-SW operates at 44.1 kHz, so 48 kHz songs are resampled to 44.1 kHz when separated.
+- SoulX-Singer SVC outputs 24 kHz mono vocals (resampled up to match accompaniment when remixed) and caps reference audio to Whisper's 30 s window (artlab trims references to 25 s). Non-octave pitch shifts will move vocals out of key relative to the original accompaniment.

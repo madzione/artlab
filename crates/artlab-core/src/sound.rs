@@ -25,6 +25,13 @@ pub fn seconds_of(path: &Path) -> Option<f64> {
     Some(r.duration() as f64 / spec.sample_rate as f64)
 }
 
+/// Sample rate and channel count of a WAV file, from its header alone.
+pub fn format_of(path: &Path) -> Option<(u32, u16)> {
+    let r = hound::WavReader::open(path).ok()?;
+    let spec = r.spec();
+    (spec.sample_rate >= 8_000 && spec.channels >= 1).then_some((spec.sample_rate, spec.channels))
+}
+
 impl Sound {
     pub fn read(path: &Path) -> Result<Self> {
         let mut r = hound::WavReader::open(path).with_context(|| format!("reading {}", path.display()))?;

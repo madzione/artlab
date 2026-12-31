@@ -55,7 +55,17 @@ pub struct DiskUse {
 fn studio_of(set: &WeightSet) -> Option<SetModel> {
     match set.id {
         id if [catalog::QWEN_IMAGE_21.id, catalog::QWEN_TURBO.id, catalog::TAEQI.id].contains(&id) => Some(SetModel::QwenImage),
-        id if [catalog::ACE_MUSIC.id, catalog::MUSIC_CAPTIONER.id, catalog::BS_ROFORMER_SW.id].contains(&id) => Some(SetModel::AceMusic),
+        id if [
+            catalog::ACE_MUSIC.id,
+            catalog::MUSIC_CAPTIONER.id,
+            catalog::BS_ROFORMER_SW.id,
+            catalog::SOULX_SINGER_SVC.id,
+            catalog::QWEN3_TTS_VOICEDESIGN.id,
+        ]
+        .contains(&id) =>
+        {
+            Some(SetModel::AceMusic)
+        }
         id if id == catalog::HELPER.id => Some(SetModel::Helper),
         id if id == catalog::HYPERFLOW_H3.id || id == catalog::RELAYVSR.id || set.dir.starts_with(catalog::MINIMAX_H3.dir) => {
             Some(SetModel::H3)
@@ -107,6 +117,8 @@ pub fn usage(s: &Settings, library: &Library, assets: &[Asset]) -> DiskUse {
     }
     // Moves made from a sentence are shared by every character.
     out.made.entry(None).or_default().add(folder_size(&library.root().join(OWN_DIR)), away);
+    // Saved voices of the Music studio.
+    out.made.entry(Some(SetModel::AceMusic)).or_default().add(folder_size(&library.root().join(artlab_core::voices::VOICES_DIR)), away);
     out.free = free(&base).map(|n| (n, mount_of(&base)));
     out
 }

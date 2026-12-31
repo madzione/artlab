@@ -14,13 +14,17 @@ mod save_record;
 mod separate;
 mod stage;
 mod track_list;
+mod voice;
+mod voice_stage;
 pub mod wave;
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use artlab_core::Asset;
 use artlab_core::plan::{Step, Want};
+use artlab_core::provenance::Record;
 use artlab_engines::audiocpp::{ATTRIBUTION, ATTRIBUTION_URL};
 use artlab_pipeline::TaskId;
 use bevy_egui::egui;
@@ -40,6 +44,8 @@ pub(crate) use records::{
 pub(crate) use save_record::{finished as record_saved, folder_picked, open as save_record, window as save_window};
 pub use separate::{SeparateForm, SeparateTask};
 pub(crate) use separate::{event as separate_event, files_picked as separate_files_picked};
+pub use voice::{VoiceForm, VoiceTask};
+pub(crate) use voice::{event as voice_event, files_picked as voice_files_picked};
 
 use crate::image_studio::GalleryTab;
 use crate::state::{Mode, Studio};
@@ -54,17 +60,19 @@ pub enum MusicTool {
     Generate,
     Records,
     Separate,
+    Voice,
     Finish,
 }
 
 impl MusicTool {
-    pub const ALL: [MusicTool; 4] = [Self::Generate, Self::Records, Self::Separate, Self::Finish];
+    pub const ALL: [MusicTool; 5] = [Self::Generate, Self::Records, Self::Separate, Self::Voice, Self::Finish];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Generate => "Generate",
             Self::Records => "Records",
             Self::Separate => "Separate",
+            Self::Voice => "Voice",
             Self::Finish => "Finish",
         }
     }
@@ -78,6 +86,7 @@ impl MusicTool {
             Self::Generate => icon::SPARKLE,
             Self::Records => icon::VINYL_RECORD,
             Self::Separate => icon::ARROWS_SPLIT,
+            Self::Voice => icon::MICROPHONE,
             Self::Finish => icon::SCISSORS,
         }
     }
@@ -87,6 +96,7 @@ impl MusicTool {
             Self::Generate => "Music from a description, instrumental or with lyrics",
             Self::Records => "Singles, EPs and albums: one artist style, a cover, and the songs in order",
             Self::Separate => "Split a song or audio file into vocals, drums, bass, guitar, piano and other",
+            Self::Voice => "Design custom voices and convert a separated song's vocals to another singer",
             Self::Finish => "Trim, loop without a seam, fade, even loudness, save",
         }
     }
@@ -100,6 +110,11 @@ pub struct MusicState {
     pub separate_mix: HashMap<(String, String), HashSet<String>>,
     /// Separation tasks queued in this session (forgotten on hide, so late events stay quiet).
     pub separate_tasks: Vec<SeparateTask>,
+    pub voice: VoiceForm,
+    /// Saved reusable voices cached from the library (refreshed on asset/voice changes, never read per frame).
+    pub voices: Vec<(artlab_core::VoiceProfile, PathBuf)>,
+    /// Voice design/import/conversion tasks queued in this session.
+    pub voice_tasks: Vec<VoiceTask>,
     pub finish: FinishForm,
     pub records: RecordsState,
     /// The music asset in the player, and the version shown (None: its current one).
@@ -124,6 +139,9 @@ impl MusicState {
             separate: SeparateForm::default(),
             separate_mix: HashMap::new(),
             separate_tasks: Vec::new(),
+            voice: VoiceForm::default(),
+            voices: Vec::new(),
+            voice_tasks: Vec::new(),
             finish: FinishForm::default(),
             records: RecordsState::new(),
             shown: None,
@@ -248,6 +266,7 @@ pub(crate) fn show(root: &mut egui::Ui, studio: &mut Studio, viewer: &mut Viewer
         MusicTool::Generate => generate::panel(ui, studio, ctx),
         MusicTool::Records => records::panel(ui, studio, ctx),
         MusicTool::Separate => separate::panel(ui, studio, ctx),
+        MusicTool::Voice => voice::panel(ui, studio, ctx),
         MusicTool::Finish => finish::panel(ui, studio, ctx),
     });
     let right = egui::Frame::new().fill(*BG).inner_margin(Margin { left: 8, right: 8, top: 8, bottom: 8 });
@@ -260,6 +279,7 @@ pub(crate) fn show(root: &mut egui::Ui, studio: &mut Studio, viewer: &mut Viewer
         match studio.music.tool {
             MusicTool::Records => record_page::show(ui, studio, ctx, central),
             MusicTool::Separate => separate::stage(ui, studio, ctx, central),
+            MusicTool::Voice => voice_stage::stage(ui, studio, ctx, central),
             _ => stage::show(ui, studio, ctx, central),
         }
     });
@@ -288,6 +308,7 @@ pub(crate) fn show(root: &mut egui::Ui, studio: &mut Studio, viewer: &mut Viewer
         match studio.music.tool {
             MusicTool::Records => record_page::space(studio),
             MusicTool::Separate => separate::space(studio),
+            MusicTool::Voice => voice::space(studio),
             _ => {
                 if let Some((_, Some((_, file)))) = shown(studio) {
                     studio.music.player.toggle(&file);
@@ -340,6 +361,83 @@ fn rail(root: &mut egui::Ui, studio: &mut Studio) {
     });
 }
 
+/// Summary of a voice-converted song version extracted from its provenance record.
+#[derive(Debug, Clone)]
+pub(crate) struct VoiceConvertInfo {
+    pub voice_name: String,
+    pub from: Option<String>,
+    pub mixed: bool,
+    pub pitch_shift: i32,
+    pub auto_pitch_shift: bool,
+    pub vocal_gain_db: f32,
+}
+
+impl VoiceConvertInfo {
+    /// Human-readable one-line detail string for tooltips and info banners.
+    pub(crate) fn detail(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(f) = &self.from {
+            parts.push(format!("from {f}"));
+        }
+        parts.push(if self.mixed { "mixed with accompaniment".into() } else { "vocals only".into() });
+        if self.pitch_shift != 0 {
+            parts.push(format!("{:+} st", self.pitch_shift));
+        } else if self.auto_pitch_shift {
+            parts.push("auto pitch".into());
+        }
+        if self.vocal_gain_db.abs() >= 0.05 {
+            parts.push(format!("vocals {:+.1} dB", self.vocal_gain_db));
+        }
+        parts.join(" · ")
+    }
+}
+
+/// Extract voice-conversion metadata from a music version's provenance settings, if it was voice-converted.
+pub(crate) fn voice_convert_info(s: &serde_json::Value) -> Option<VoiceConvertInfo> {
+    if s["tool"].as_str() != Some("voice_convert") {
+        return None;
+    }
+    let voice_name = s["voice_name"].as_str().map(str::trim).filter(|n| !n.is_empty()).unwrap_or("target voice").to_string();
+    let from = s["from"].as_str().map(str::trim).filter(|f| !f.is_empty()).map(String::from);
+    let mixed = s["mixed"].as_bool().unwrap_or(true);
+    let pitch_shift = s["pitch_shift"].as_i64().unwrap_or(0) as i32;
+    let auto_pitch_shift = s["auto_pitch_shift"].as_bool().unwrap_or(false);
+    let vocal_gain_db = s["vocal_gain_db"].as_f64().unwrap_or(0.0) as f32;
+    Some(VoiceConvertInfo { voice_name, from, mixed, pitch_shift, auto_pitch_shift, vocal_gain_db })
+}
+
+/// Resolve the original song's provenance record via `MetaCache`, following `from_unit` for older
+/// `voice_convert` versions that were saved before original metadata was carried forward.
+pub(crate) fn origin_record(studio: &mut Studio, path: &Path, rec: &Arc<Record>) -> Arc<Record> {
+    let mut cur = rec.clone();
+    let mut cur_path = path.to_path_buf();
+    for _ in 0..4 {
+        let has_origin = cur.settings["words"].as_str().is_some_and(|w| !w.trim().is_empty())
+            || cur.settings["lyrics"].as_str().is_some_and(|l| !l.trim().is_empty());
+        if has_origin || cur.settings["tool"].as_str() != Some("voice_convert") {
+            return cur;
+        }
+        let Some(unit) = cur.settings["from_unit"].as_str().filter(|u| artlab_core::Library::valid_id(u)) else {
+            return cur;
+        };
+        let Some(parent) = cur_path.parent() else { return cur };
+        let next_path = parent.join(format!("{unit}.wav"));
+        if next_path == cur_path {
+            return cur;
+        }
+        let Some(next) = studio.meta.record(&next_path) else { return cur };
+        cur = next;
+        cur_path = next_path;
+    }
+    cur
+}
+
+/// Open Music › Voice on Convert for a specific song (and optional version).
+pub(crate) fn open_voice_convert(studio: &mut Studio, asset: &str, version: Option<usize>) {
+    show_music(studio, asset, version);
+    voice::open_convert(studio);
+}
+
 /// "Generate · 1:00 · 15 steps · seed 42 · English" (or "Finish from v1 · seamless loop · −14 LUFS") from a record.
 pub(crate) fn summary(s: &serde_json::Value) -> String {
     let mut parts = Vec::new();
@@ -355,6 +453,18 @@ pub(crate) fn summary(s: &serde_json::Value) -> String {
             parts.push(format!("Separate · {stem}"));
             if let Some(from) = s["from"].as_str().filter(|f| !f.is_empty()) {
                 parts.push(format!("from {}", truncate(from, 28)));
+            }
+        }
+        Some("voice_convert") => {
+            let voice = s["voice_name"].as_str().unwrap_or("target voice");
+            let base = if s["mixed"].as_bool() == Some(false) { "Vocals converted" } else { "Voice converted" };
+            let tag = match s["from"].as_str().filter(|f| !f.is_empty()) {
+                Some(f) => format!("{base} from {f} · {}", truncate(voice, 22)),
+                None => format!("{base} · {}", truncate(voice, 24)),
+            };
+            parts.push(tag);
+            if let Some(p) = s["pitch_shift"].as_i64().filter(|&p| p != 0) {
+                parts.push(format!("{p:+} st"));
             }
         }
         Some("mix") => {
@@ -411,9 +521,12 @@ pub(crate) fn versions(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Conte
     )));
     ui.add_space(4.0);
     let mut open_sep: Option<usize> = None;
+    let mut open_voice: Option<usize> = None;
     egui::ScrollArea::vertical().id_salt("music-versions").auto_shrink([false, false]).show(ui, |ui| {
         for (i, path) in versions.iter().rev() {
             let rec = studio.meta.record(path);
+            let orig = rec.as_ref().map(|r| origin_record(studio, path, r));
+            let vc = rec.as_ref().and_then(|r| voice_convert_info(&r.settings));
             let selected = on == Some(*i);
             let vs = a.version_stems(*i);
             let is_cur = current == Some(*i);
@@ -425,16 +538,25 @@ pub(crate) fn versions(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Conte
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     let num = a.step(Step::Music).map_or(i + 1, |s| s.number(*i));
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(format!("v{num}")).font(theme::semibold(13.0)).color(*TEXT));
                         if is_cur {
                             ui.label(RichText::new(icon::STAR).size(11.0).color(*ACCENT)).on_hover_text("In use");
                         }
+                        if let Some(vc) = &vc {
+                            let lbl = format!("{} {}", icon::MICROPHONE, truncate(&vc.voice_name, 16));
+                            if ui
+                                .add(egui::Label::new(RichText::new(lbl).size(11.0).color(*TEXT2)).sense(Sense::click()))
+                                .on_hover_text(format!("Voice converted: {} ({}). Click to open Voice.", vc.voice_name, vc.detail()))
+                                .clicked()
+                            {
+                                open_voice = Some(*i);
+                            }
+                        }
                         if let Some(vs) = vs {
-                            let colour = if is_cur { *ACCENT } else { *TEXT2 };
                             let lbl = format!("{} {} stems", icon::ARROWS_SPLIT, vs.stems.len());
                             if ui
-                                .add(egui::Label::new(RichText::new(lbl).size(11.0).color(colour)).sense(Sense::click()))
+                                .add(egui::Label::new(RichText::new(lbl).size(11.0).color(*TEXT2)).sense(Sense::click()))
                                 .on_hover_text("Click to open separated stems for this version")
                                 .clicked()
                             {
@@ -458,8 +580,10 @@ pub(crate) fn versions(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Conte
                     }
                     if let Some(r) = &rec {
                         ui.add(egui::Label::new(theme::weak(summary(&r.settings))).wrap());
-                        let words = r.settings["words"].as_str().unwrap_or("");
-                        ui.add(egui::Label::new(RichText::new(truncate(words, 90)).size(11.5).color(*TEXT2)).wrap());
+                        let words = orig.as_ref().and_then(|o| o.settings["words"].as_str()).unwrap_or("");
+                        if !words.trim().is_empty() {
+                            ui.add(egui::Label::new(RichText::new(truncate(words, 90)).size(11.5).color(*TEXT2)).wrap());
+                        }
                     }
                 })
                 .response;
@@ -476,6 +600,9 @@ pub(crate) fn versions(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Conte
         studio.music.separate.external = None;
         studio.music.separate.show_source = false;
         studio.music.tool = MusicTool::Separate;
+    }
+    if let Some(idx) = open_voice {
+        open_voice_convert(studio, &a.id, Some(idx));
     }
 }
 
@@ -524,5 +651,31 @@ pub(crate) fn remember(studio: &mut Studio, mode: Mode) {
         if let Some(f) = studio.music.player.state().file {
             studio.music.player.toggle(&f);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn voice_convert_info_and_summary() {
+        let s = serde_json::json!({
+            "tool": "voice_convert",
+            "voice_name": "Velvet Alto",
+            "from": "v1",
+            "mixed": true,
+            "pitch_shift": 12,
+            "vocal_gain_db": 1.5,
+            "seconds": 95.0,
+        });
+        let info = voice_convert_info(&s).expect("voice_convert info");
+        assert_eq!(info.voice_name, "Velvet Alto");
+        assert_eq!(info.from.as_deref(), Some("v1"));
+        assert!(info.mixed);
+        assert_eq!(info.pitch_shift, 12);
+        assert_eq!(info.detail(), "from v1 · mixed with accompaniment · +12 st · vocals +1.5 dB");
+        assert_eq!(summary(&s), "Voice converted from v1 · Velvet Alto · 1:35 · +12 st");
+        assert!(voice_convert_info(&serde_json::json!({ "tool": "generate" })).is_none());
     }
 }

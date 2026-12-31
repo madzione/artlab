@@ -972,6 +972,31 @@ pub mod ffmpeg {
         base().arg("-i").arg(src).args(["-map", "0:a:0", "-vn", "-ac", "2", "-c:a", "pcm_s16le"]).arg(out)
     }
 
+    /// Any sound or video file as a 24 kHz mono 16-bit WAV for a saved Voice profile or SoulX-Singer SVC reference
+    /// (docs/music-studio.md#voice-conversion). Optionally caps the duration to `max_secs`.
+    pub fn voice_ref_wav(src: &Path, out: &Path, max_secs: Option<f64>) -> Invocation {
+        let mut inv = base().arg("-i").arg(src).args(["-map", "0:a:0", "-vn", "-ac", "1", "-ar", "24000", "-c:a", "pcm_s16le"]);
+        if let Some(secs) = max_secs.filter(|s| s.is_finite() && *s > 0.0) {
+            inv = inv.arg("-t").arg(format!("{secs:.3}"));
+        }
+        inv.arg(out)
+    }
+
+    /// Resample an audio WAV to `rate` Hz and `channels` channels as float32 WAV (for mixing 24 kHz converted vocals
+    /// back with a 44.1 / 48 kHz stereo accompaniment track).
+    pub fn resample_audio(src: &Path, out: &Path, rate: u32, channels: u16) -> Invocation {
+        base()
+            .arg("-i")
+            .arg(src)
+            .args(["-map", "0:a:0", "-vn"])
+            .arg("-ac")
+            .arg(channels.max(1).to_string())
+            .arg("-ar")
+            .arg(rate.max(8_000).to_string())
+            .args(["-c:a", "pcm_f32le"])
+            .arg(out)
+    }
+
     /// Frames `start`..`start + count` of `src` as an MJPEG AVI without sound, for sd.cpp's DGL clip loader (Upscale
     /// reads a clip in parts, `clip_parts`).
     pub fn part(src: &Path, start: u32, count: u32, out: &Path) -> Invocation {

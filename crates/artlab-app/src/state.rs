@@ -610,6 +610,12 @@ pub enum FilePurpose {
     ImportMusic,
     /// Music › Separate: the folder all separated stems go into (`(src, filename_without_ext)`).
     SaveStems(Vec<(PathBuf, String)>),
+    /// Music › Voice designer: an existing audio sample to import as a reusable Voice.
+    VoiceSample,
+    /// Music › Voice convert: an external isolated vocals file on disk.
+    ConvertVocals,
+    /// Music › Voice convert: an external target voice audio sample on disk.
+    ConvertVoiceRef,
     /// Video: a picture, clip or sound for a slot (start, end, reference, soundtrack).
     VideoMedia(crate::video_studio::Slot),
     /// Video studio: clips of the person's own to bring in as video assets.
@@ -1125,6 +1131,7 @@ impl Studio {
             .collect();
         // One that is hidden no more, but still in the encrypted folder, comes when it is out: its files move until then.
         self.assets = all.into_iter().filter(|a| self.show_hidden || !(a.hidden || lib.encrypted(&a.id))).collect();
+        self.music.voices = self.runner.list_voices(self.show_hidden);
         for name in newly {
             self.toast(format!("\"{name}\" is hidden now, like all you make while hidden assets are shown."), false);
         }
@@ -1339,7 +1346,9 @@ pub fn pump_events(mut studio: ResMut<Studio>, mut viewer: ResMut<ViewerState>) 
     let mut assets_changed = false;
     let mut status_changed = false;
     for e in events {
-        let quiet = crate::image_studio::extract_event(&mut studio, &e) || crate::music_studio::separate_event(&mut studio, &e);
+        let quiet = crate::image_studio::extract_event(&mut studio, &e)
+            || crate::music_studio::separate_event(&mut studio, &e)
+            || crate::music_studio::voice_event(&mut studio, &e);
         let entry = studio.tasks.entry(e.task).or_insert_with(|| TaskView {
             label: e.label.clone(),
             asset: e.asset.clone(),
@@ -1403,6 +1412,9 @@ pub fn pump_events(mut studio: ResMut<Studio>, mut viewer: ResMut<ViewerState>) 
                 if !studio.out_of_sight(e.asset.as_deref()) {
                     studio.toast(format!("New move ready: {id}. Make the moves to put it on the character."), false);
                 }
+            }
+            EventKind::VoiceMade(_) => {
+                assets_changed = true;
             }
             EventKind::Finished => {
                 entry.state = TaskState::Done;

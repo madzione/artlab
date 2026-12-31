@@ -67,6 +67,7 @@ pub mod separate;
 mod sheet;
 pub mod video;
 pub mod video_edit;
+pub mod voice;
 pub mod words;
 pub use lato::{Reach as LatoReach, reach as lato_reach};
 pub use sheet::{PropReport, SheetPropReady, SheetReadyReport, SplitReport, sheet_options};

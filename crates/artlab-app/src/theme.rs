@@ -750,6 +750,21 @@ pub fn chip(ui: &mut Ui, text: &str, selected: bool) -> Response {
     shape_chip(ui, text, None, selected)
 }
 
+/// A compact clickable pill badge with fixed allocation (never changes size or jitters on hover).
+pub fn pill(ui: &mut Ui, text: &str, fg: Color32, stroke: Color32) -> Response {
+    let galley = ui.painter().layout_no_wrap(text.to_string(), medium(11.5), fg);
+    let size = vec2(galley.size().x + 20.0, 24.0);
+    let (rect, r) = ui.allocate_exact_size(size, Sense::click());
+    let fill = if r.hovered() { *CARD_HI } else { *CARD };
+    ui.painter().rect_filled(rect, 12, fill);
+    ui.painter().rect_stroke(rect, 12, Stroke::new(1.0, stroke), StrokeKind::Inside);
+    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, fg);
+    if r.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    r
+}
+
 /// A [`chip`] that picks a picture shape: a small outline of it (width and height, any scale) before the label.
 pub fn shape_chip(ui: &mut Ui, text: &str, shape: Option<(u32, u32)>, selected: bool) -> Response {
     let font = FontId::proportional(12.5);

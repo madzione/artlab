@@ -172,6 +172,7 @@ fn play_button(ui: &mut egui::Ui, size: f32, playing: bool, on: bool) -> egui::R
 enum Do {
     Open,
     Separate,
+    Voice,
     Use,
     Again,
     Make,
@@ -343,6 +344,24 @@ pub(super) fn song_line(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Cont
             if live && sr.clicked() {
                 todo = Some(Do::Separate);
             }
+            tag_x = t.max.x + 6.0;
+        }
+    }
+    if let Some(voice) = &row.voice
+        && task.is_none()
+    {
+        let label = format!("{} {}", icon::MICROPHONE, truncate(voice, 16));
+        let g = ui.painter().layout_no_wrap(label, FontId::proportional(11.0), *TEXT2);
+        let t = Rect::from_min_size(pos2(tag_x, name.center().y - 9.0), vec2(g.size().x + 14.0, 18.0));
+        if t.max.x < words.max.x {
+            ui.painter().rect_stroke(t, 9, Stroke::new(1.0, *LINE), egui::StrokeKind::Inside);
+            ui.painter().galley(t.center() - g.size() / 2.0, g, *TEXT2);
+            let vr = ui
+                .interact(t, ui.id().with(("row-voice", &a.id, i, live)), Sense::click())
+                .on_hover_text(format!("Voice converted to {voice}. Click to open Voice."));
+            if live && vr.clicked() {
+                todo = Some(Do::Voice);
+            }
         }
     }
 
@@ -377,6 +396,9 @@ fn menu(ui: &mut egui::Ui, studio: &Studio, a: &Asset, row: &Row, task: Option<a
             None => "Separate into stems",
         };
         item(ui, true, icon::ARROWS_SPLIT, sep_label, "Split or play separated stems", Do::Separate);
+        if row.stems.is_some() {
+            item(ui, true, icon::MICROPHONE, "Convert voice", "Convert this song's singing voice (SoulX-Singer SVC)", Do::Voice);
+        }
         let hint = "Generate, with this song's words, lyrics and settings: change them and make new versions";
         item(ui, true, icon::SLIDERS_HORIZONTAL, "Change it in Generate", hint, Do::Use);
         let hint = "A new version with the record's artist style as it is now, the same own words and lyrics, and a new seed";
@@ -409,6 +431,9 @@ fn act(studio: &mut Studio, a: &Asset, row: &Row, d: Do) {
             studio.music.separate.external = None;
             studio.music.separate.show_source = false;
             studio.music.tool = MusicTool::Separate;
+        }
+        (Do::Voice, Some(id)) => {
+            super::open_voice_convert(studio, id, None);
         }
         (Do::Use, Some(id)) => {
             super::show_music(studio, id, None);

@@ -19,9 +19,11 @@ pub mod stems;
 pub mod timings;
 pub mod trash;
 pub mod vault;
+pub mod voices;
 pub mod wording;
 
 pub use library::{Asset, AssetId, Library, Stale, StepRecord, StepState};
 pub use plan::{Have, Step, Want};
 pub use settings::Settings;
 pub use stems::{StemEntry, StemsStatus, VersionStems};
+pub use voices::{VoiceProfile, VoiceSource};

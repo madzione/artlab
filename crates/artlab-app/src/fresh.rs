@@ -377,6 +377,11 @@ fn clear(studio: &mut Studio, ctx: &egui::Context, tool: &Tool, what: What) -> O
             f.start_over(what);
             put(studio, f, |s| &mut s.music.separate)
         }
+        Tool::Music(MusicTool::Voice) => {
+            let mut f = studio.music.voice.clone();
+            f.start_over(what);
+            put(studio, f, |s| &mut s.music.voice)
+        }
         Tool::Music(MusicTool::Records) => return None,
         Tool::Record(Page::Songs) => {
             let mut other = music::clear_new(studio);
@@ -591,6 +596,15 @@ mod tests {
         assert!(s.music.separate.external.is_some());
         start_over(&mut s, &ctx, What::Settings);
         assert!(s.music.separate.external.is_some() && s.music.separate.overlap == artlab_pipeline::SEPARATE_OVERLAP);
+        s.music.tool = MusicTool::Voice;
+        s.music.voice.design_instruct = "warm alto".into();
+        s.music.voice.pitch_shift = 12;
+        start_over(&mut s, &ctx, What::Inputs);
+        assert!(s.music.voice.design_instruct.is_empty() && s.music.voice.pitch_shift == 12);
+        undo(&mut s, &ctx);
+        assert_eq!(s.music.voice.design_instruct, "warm alto");
+        start_over(&mut s, &ctx, What::Settings);
+        assert_eq!((s.music.voice.design_instruct.as_str(), s.music.voice.pitch_shift), ("warm alto", 0));
         s.music.tool = MusicTool::Finish;
         s.music.finish.aim(&pic, 20.0);
         (s.music.finish.end, s.music.finish.fade_in) = (9.0, 2.0);

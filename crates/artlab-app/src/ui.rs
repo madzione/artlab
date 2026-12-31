@@ -620,6 +620,14 @@ pub(crate) fn pick_file(studio: &mut Studio, purpose: FilePurpose) {
             FilePurpose::SaveStems(_) => {
                 rfd::FileDialog::new().set_title("A folder for the separated stems").pick_folder().into_iter().collect()
             }
+            FilePurpose::VoiceSample | FilePurpose::ConvertVocals | FilePurpose::ConvertVoiceRef => rfd::FileDialog::new()
+                .add_filter(
+                    "Audio or video with sound",
+                    &["wav", "flac", "mp3", "ogg", "opus", "m4a", "aac", "aiff", "mp4", "webm", "mov", "mkv"],
+                )
+                .pick_file()
+                .into_iter()
+                .collect(),
             FilePurpose::DescribeSong(_) => rfd::FileDialog::new()
                 .add_filter(
                     "Songs, and videos with sound",
@@ -702,6 +710,10 @@ fn poll_file_pick(studio: &mut Studio, viewer: &mut ViewerState) {
                     crate::music_studio::separate_files_picked(studio, &purpose, files);
                     return;
                 }
+                FilePurpose::VoiceSample | FilePurpose::ConvertVocals | FilePurpose::ConvertVoiceRef => {
+                    crate::music_studio::voice_files_picked(studio, &purpose, files);
+                    return;
+                }
                 _ => {}
             }
             if matches!(
@@ -760,6 +772,9 @@ fn poll_file_pick(studio: &mut Studio, viewer: &mut ViewerState) {
                 | FilePurpose::SeparateAudio
                 | FilePurpose::ImportMusic
                 | FilePurpose::SaveStems(_)
+                | FilePurpose::VoiceSample
+                | FilePurpose::ConvertVocals
+                | FilePurpose::ConvertVoiceRef
                 | FilePurpose::VideoLora
                 | FilePurpose::VideoSave { .. }
                 | FilePurpose::FilmRenderOut { .. }

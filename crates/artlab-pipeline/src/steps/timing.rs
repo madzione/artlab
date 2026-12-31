@@ -14,7 +14,7 @@ use artlab_core::settings::{FastWay, ModelEngine, RefineEngine, SetModel};
 use artlab_core::timings::{Run, Work};
 use artlab_core::{Asset, Library};
 use artlab_engines::catalog::{BEN3, REALESRGAN, Resolved, SAM3, SD_VULKAN, WTIVO_ENGINE};
-use artlab_engines::{audiocpp, bs_roformer, ultratex, video as h3};
+use artlab_engines::{audiocpp, bs_roformer, qwen3_tts, soulx_singer, ultratex, video as h3};
 use artlab_geo::studio::{self, SIZE_STEP};
 
 use super::extract::{ExtractJob, FindJob, Look};
@@ -22,6 +22,7 @@ use super::image_studio::{self, ImageJob, ImageTool, Transparency};
 use super::music::MusicJob;
 use super::separate::SeparateJob;
 use super::video::{VideoJob, VideoTool};
+use super::voice::{VoiceConvertJob, VoiceDesignJob};
 use super::words::{WordsJob, WordsTask};
 use super::{Editor, MoveJob, SkinJob, SkinStage, d3v3_model, refine, texture};
 use crate::{FrontChoice, RigFrom, RunOptions, ViewTweaks};
@@ -326,6 +327,25 @@ pub fn separate(s: &Settings, r: &Resolved, job: &SeparateJob) -> Work {
     Work::new("music separate", model, bs_roformer::estimate_seconds(secs, job.overlap))
         .with("engine", engine(s, &r.audiocpp))
         .with("overlap", job.overlap)
+        .size(format!("{secs:.0} s"))
+}
+
+pub fn voice_design(s: &Settings, r: &Resolved, job: &VoiceDesignJob) -> Work {
+    let model = r.qwen3_tts_voicedesign().map(|p| name(&p)).unwrap_or_default();
+    let chars = job.text.trim().chars().count().max(20);
+    let bucket = ((chars + 25) / 50 * 50).max(50);
+    Work::new("voice design", model, qwen3_tts::estimate_seconds(chars))
+        .with("engine", engine(s, &r.audiocpp))
+        .size(format!("{bucket} chars"))
+}
+
+pub fn voice_convert(s: &Settings, r: &Resolved, job: &VoiceConvertJob) -> Work {
+    let model = r.soulx_singer_svc().map(|p| name(&p)).unwrap_or_default();
+    let secs = if job.seconds > 0.0 { job.seconds } else { artlab_core::sound::seconds_of(&job.vocals).unwrap_or(60.0) };
+    Work::new("voice convert", model, soulx_singer::estimate_seconds(secs, job.steps))
+        .with("engine", engine(s, &r.audiocpp))
+        .with("steps", job.steps)
+        .with("guidance", on_off(job.guidance > 0.0))
         .size(format!("{secs:.0} s"))
 }
 
@@ -720,6 +740,29 @@ mod tests {
             overlap: 4,
             seconds: 30.0,
         };
+        let vdes =
+            VoiceDesignJob { name: secret.into(), instruct: secret.into(), text: secret.into(), seed: 987_654_321, ..Default::default() };
+        let vcon = VoiceConvertJob {
+            source_asset: Some(secret.into()),
+            source_name: secret.into(),
+            source_version_index: Some(0),
+            source_unit: Some("music-1".into()),
+            vocals: secret.into(),
+            accompaniment: vec![],
+            voice_id: Some(secret.into()),
+            voice_name: secret.into(),
+            voice_ref: secret.into(),
+            voice_text: secret.into(),
+            mix_with_accompaniment: true,
+            match_vocal_level: true,
+            vocal_gain_db: 0.0,
+            steps: 32,
+            guidance: 3.0,
+            pitch_shift: 0,
+            auto_pitch_shift: false,
+            seed: 987_654_321,
+            seconds: 30.0,
+        };
         let wrd = WordsJob { text: secret.into(), change: secret.into(), instruction: Some(secret.into()), ..Default::default() };
         let opts = RunOptions { seed: Some(987_654_321), names: Some(vec![secret.into()]), ..Default::default() };
         let on = Subject::new(Want::Prop, false);
@@ -734,6 +777,8 @@ mod tests {
             video(&s, &r, &vid, None),
             music(&s, &r, &mus),
             separate(&s, &r, &sep),
+            voice_design(&s, &r, &vdes),
+            voice_convert(&s, &r, &vcon),
             words(&s, &r, &wrd),
         ];
         all.extend(Step::ALL.iter().map(|st| step(&s, &r, &lib, *st, on, &opts)));

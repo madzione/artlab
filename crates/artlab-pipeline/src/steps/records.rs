@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use artlab_core::plan::Step;
-use artlab_core::provenance::Record;
 use artlab_core::sound::{self, Sound};
 use artlab_core::{Asset, Library};
 use artlab_engines::Progress;
@@ -347,7 +346,7 @@ pub async fn save(lib: &Library, record: &str, job: &SaveRecord, on: On<'_>, can
 /// Whether a song in use was made for `record` with another style than the record has now.
 pub fn older_style(record: &Asset, song: &Path) -> bool {
     let Some(info) = &record.record else { return false };
-    Record::read(song).is_some_and(|r| {
+    super::music::origin_record(song).is_some_and(|r| {
         r.settings["record"].as_str() == Some(record.id.as_str())
             && r.settings["style"].as_str().is_some_and(|s| s.trim() != info.style.trim())
     })
@@ -358,7 +357,10 @@ mod tests {
     use super::*;
     use artlab_core::plan::{Have, Want};
     use artlab_core::records::{RecordInfo, RecordSong, SongPlan};
-    use artlab_core::{StepState, provenance::FileRef};
+    use artlab_core::{
+        StepState,
+        provenance::{FileRef, Record},
+    };
 
     fn tone(level: f32) -> Sound {
         let samples = (0..96_000).flat_map(|i| [level * (i as f32 * 0.13).sin(); 2]).collect();

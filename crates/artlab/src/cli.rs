@@ -1278,6 +1278,50 @@ pub enum MusicCmd {
         #[arg(long, default_value_t = 16)]
         bits: u16,
     },
+    /// Reusable voices for singing voice conversion (docs/music-studio.md#voice-designer): design with Qwen3-TTS 1.7B
+    /// VoiceDesign or import existing audio samples (+ optional transcript).
+    Voice {
+        #[command(subcommand)]
+        cmd: crate::voice_cli::VoiceCmd,
+    },
+    /// Convert a separated song's vocals (or an isolated vocal file) to another voice with SoulX-Singer SVC
+    /// (docs/music-studio.md#voice-conversion).
+    Convert {
+        /// A separated song in the Library, or an isolated vocals audio file on disk.
+        song: String,
+        /// Target voice: a saved voice id/name (`artlab music voice list`) or an audio sample file on disk.
+        #[arg(long)]
+        voice: String,
+        /// Song version whose separated stems to use (default: the one in use).
+        #[arg(long)]
+        version: Option<usize>,
+        /// Save converted vocals only instead of mixing back with accompaniment stems.
+        #[arg(long)]
+        vocals_only: bool,
+        /// Pitch shift in semitones (−24 to +24; use −12, 0, or +12 to stay in key with accompaniment).
+        #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
+        pitch_shift: i32,
+        /// Automatically match target voice's median pitch when pitch_shift is 0.
+        #[arg(long)]
+        auto_pitch_shift: bool,
+        /// Extra vocal mix level adjustment in dB (−12 to +12).
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        vocal_gain: f32,
+        /// Do not auto-match converted vocals loudness to the original vocals stem.
+        #[arg(long)]
+        no_match_level: bool,
+        /// Flow-matching denoising steps (default 32).
+        #[arg(long, default_value_t = artlab_pipeline::SVC_STEPS)]
+        steps: u32,
+        /// Classifier-free guidance scale (default 3.0; 0 disables guidance).
+        #[arg(long, default_value_t = artlab_pipeline::SVC_GUIDANCE)]
+        guidance: f32,
+        #[arg(long)]
+        seed: Option<u64>,
+        /// Optional transcript/notes when passing an external audio sample as --voice.
+        #[arg(long, default_value = "")]
+        voice_text: String,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -1617,7 +1661,7 @@ fn follow_with(rx: &mpsc::Receiver<Event>, task: TaskId, made: &mut dyn FnMut(&s
                 return false;
             }
             EventKind::MoveMade(id) => eprintln!("✔ new move {id}"),
-            EventKind::Queued | EventKind::Preview { .. } | EventKind::Words(_) | EventKind::Found(_) => {}
+            EventKind::Queued | EventKind::Preview { .. } | EventKind::Words(_) | EventKind::Found(_) | EventKind::VoiceMade(_) => {}
         }
     }
     false
@@ -2015,7 +2059,7 @@ fn run_command(cmd: Command, hidden: bool, runner: &Runner, rx: &mpsc::Receiver<
             print_files(runner, &asset)?;
             ensure!(ok, "run failed");
         }
-        Command::Music { cmd } => music(runner, rx, cmd)?,
+        Command::Music { cmd } => music(runner, rx, cmd, hidden)?,
         Command::Record { cmd } => crate::record_cli::run(runner, rx, cmd, hidden)?,
         Command::Video { cmd } => video(runner, rx, cmd)?,
         Command::Film { cmd } => crate::film_cli::run(runner, rx, cmd, hidden)?,
@@ -2331,14 +2375,24 @@ fn run_command(cmd: Command, hidden: bool, runner: &Runner, rx: &mpsc::Receiver<
         }
         Command::Wording { cmd } => wording(runner, cmd.unwrap_or(WordingCmd::List))?,
         Command::List => {
-            for a in runner.library().list().into_iter().filter(|a| hidden || !a.hidden) {
+            let lib = runner.library();
+            for a in lib.list().into_iter().filter(|a| hidden || !a.hidden) {
                 let stems = match a.stems_status() {
                     Some(artlab_core::StemsStatus::Current { count, .. }) => format!("  [{count} stems]"),
                     Some(artlab_core::StemsStatus::Outdated { from_number, .. }) => format!("  [stems outdated: v{from_number}]"),
                     None => String::new(),
                 };
+                let voice = (a.want == Want::Music)
+                    .then(|| a.current(Step::Music).and_then(|rel| artlab_core::provenance::Record::read(&lib.abs(&a, rel))))
+                    .flatten()
+                    .filter(|r| r.settings["tool"].as_str() == Some("voice_convert"))
+                    .map(|r| {
+                        let name = r.settings["voice_name"].as_str().filter(|n| !n.trim().is_empty()).unwrap_or("target voice");
+                        format!("  [voice: {name}]")
+                    })
+                    .unwrap_or_default();
                 let mark = if a.hidden { "  (hidden)" } else { "" };
-                println!("{:<48} {:<12} {}{stems}{mark}", a.id, a.status_line(), a.name);
+                println!("{:<48} {:<12} {}{stems}{voice}{mark}", a.id, a.status_line(), a.name);
             }
         }
         Command::Merge { target, sources } => {
@@ -2892,7 +2946,7 @@ fn print_videos(lib: &artlab_core::Library, id: &str) -> Result<()> {
 }
 
 /// `artlab music …` (docs/music-studio.md).
-fn music(runner: &Runner, rx: &mpsc::Receiver<Event>, cmd: MusicCmd) -> Result<()> {
+fn music(runner: &Runner, rx: &mpsc::Receiver<Event>, cmd: MusicCmd, show_hidden: bool) -> Result<()> {
     use artlab_pipeline::{FinishMusic, MusicJob, MusicSampler, music::clock};
     let lib = runner.library();
     // A music asset and the index of version `number` (default: the one in use).
@@ -3131,6 +3185,41 @@ fn music(runner: &Runner, rx: &mpsc::Receiver<Event>, cmd: MusicCmd) -> Result<(
             let comment = if ace { format!("AI-generated with ACE Music v1 Flash (acemusic.ai). {words}") } else { a.description.clone() };
             s.write(&file, bits, &[("INAM", a.name.clone()), ("ICMT", comment)])?;
             println!("{}", file.display());
+        }
+        MusicCmd::Voice { cmd } => {
+            crate::voice_cli::run_voice(cmd, runner, rx, show_hidden)?;
+        }
+        MusicCmd::Convert {
+            song,
+            voice,
+            version: v,
+            vocals_only,
+            pitch_shift,
+            auto_pitch_shift,
+            vocal_gain,
+            no_match_level,
+            steps,
+            guidance,
+            seed,
+            voice_text,
+        } => {
+            crate::voice_cli::run_convert(
+                runner,
+                rx,
+                show_hidden,
+                song,
+                voice,
+                v,
+                vocals_only,
+                pitch_shift,
+                auto_pitch_shift,
+                vocal_gain,
+                no_match_level,
+                steps,
+                guidance,
+                seed,
+                voice_text,
+            )?;
         }
     }
     Ok(())

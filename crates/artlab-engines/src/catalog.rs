@@ -169,7 +169,7 @@ pub const PIXAL3D_MV: WeightSet = WeightSet {
     ],
 };
 
-pub const WEIGHT_SETS: [&WeightSet; 30] = [
+pub const WEIGHT_SETS: [&WeightSet; 32] = [
     &FLUX2_KLEIN,
     &PIXAL3D_SV,
     &BEN3,
@@ -191,6 +191,8 @@ pub const WEIGHT_SETS: [&WeightSet; 30] = [
     &HELPER,
     &ACE_MUSIC,
     &BS_ROFORMER_SW,
+    &SOULX_SINGER_SVC,
+    &QWEN3_TTS_VOICEDESIGN,
     &MUSIC_CAPTIONER,
     &MINIMAX_H3,
     &MINIMAX_H3_TURBO,
@@ -918,6 +920,39 @@ pub const BS_ROFORMER_SW: WeightSet = WeightSet {
         url: "https://huggingface.co/audio-cpp/audio.cpp-gguf/resolve/0dc9c9307387635eb7731ae879671026c6994824/BS-RoFormer-SW-GGUF/bs-roformer-sw-q8_0.gguf",
         sha256: "eaaa4319db0d486f228beb277849055f02fac20c51338b411d9f2aca97618c1c",
         size: 188_281_088,
+    }],
+};
+
+/// SoulX-Singer SVC (Music studio: Voice conversion, docs/music-studio.md#voice-conversion), as audio.cpp's Q8_0 GGUF
+/// package. Self-contained: embeds Whisper-base content encoder, RMVPE pitch extractor, DiT flow model and Vocos vocoder.
+pub const SOULX_SINGER_SVC: WeightSet = WeightSet {
+    id: "soulx-singer-svc",
+    label: "SoulX-Singer SVC (Music studio: Voice conversion)",
+    dir: "soulx-singer-svc",
+    licence: "Apache-2.0 (SoulX-Singer code and weights; GGUF by audio.cpp). Bundles Whisper-base (MIT) and RMVPE (MIT); \
+              commercial use allowed.",
+    optional: true,
+    files: &[WeightFile {
+        name: "soulx-singer-svc-q8_0.gguf",
+        url: "https://huggingface.co/audio-cpp/SoulX-Singer-GGUF/resolve/ded36295f789661e590e4bf6ad49a25470cf830d/SoulX-Singer-SVC-GGUF/soulx-singer-svc-q8_0.gguf",
+        sha256: "1ed47055d338ddaadd7951fd8e19057fb9c367725c91e21b1b3761515db39bbb",
+        size: 1_593_903_776,
+    }],
+};
+
+/// Qwen3-TTS 12Hz 1.7B VoiceDesign (Music studio: Voice designer, docs/music-studio.md#voice-designer), as audio.cpp's
+/// Q8_0 GGUF package. Creates custom voice samples from natural-language descriptions in 10 languages.
+pub const QWEN3_TTS_VOICEDESIGN: WeightSet = WeightSet {
+    id: "qwen3-tts-voicedesign",
+    label: "Qwen3-TTS 1.7B VoiceDesign (Music studio: Voice designer)",
+    dir: "qwen3-tts-voicedesign",
+    licence: "Apache-2.0 (Qwen / Alibaba Group; GGUF by audio.cpp). Commercial use allowed.",
+    optional: true,
+    files: &[WeightFile {
+        name: "qwen3-tts-12hz-1.7b-voicedesign-q8_0.gguf",
+        url: "https://huggingface.co/audio-cpp/audio.cpp-gguf/resolve/0dc9c9307387635eb7731ae879671026c6994824/Qwen3-TTS-12Hz-1.7B-VoiceDesign-GGUF/qwen3-tts-12hz-1.7b-voicedesign-q8_0.gguf",
+        sha256: "b86e03d1d2077bbaed157ab7a7fc646c3e309e69afa52c5e1c86b622b4715057",
+        size: 2_817_000_064,
     }],
 };
 
@@ -1761,7 +1796,7 @@ pub const AUDIOCPP: SourceBuild = SourceBuild {
     version: "3383761",
     repo: "https://github.com/0xShug0/audio.cpp.git",
     commit: "3383761b6a99419a538f7a1bca7e0ba378130288",
-    dir: "audiocpp-3383761-s1",
+    dir: "audiocpp-3383761-s2",
     system: BuildSystem::CMake {
         // Only the models artlab runs, of about a hundred (one of the others doesn't compile with Debian 12's GCC).
         flags: &[
@@ -1769,7 +1804,7 @@ pub const AUDIOCPP: SourceBuild = SourceBuild {
             "-DENGINE_ENABLE_NATIVE_CPU=OFF",
             "-DAUDIOCPP_DEPLOYMENT_BUILD=ON",
             "-DAUDIOCPP_MODEL_SET=custom",
-            "-DAUDIOCPP_MODELS=ace_music,bs_roformer",
+            "-DAUDIOCPP_MODELS=ace_music,bs_roformer,soulx_singer,qwen3_tts",
         ],
         targets: &["audiocpp_cli"],
     },
@@ -2310,6 +2345,32 @@ impl Resolved {
         crate::bs_roformer::find_model(&self.own_weights())
     }
 
+    /// SoulX-Singer SVC (docs/music-studio.md#voice-conversion): an own override, artlab's download, or auto-discovered
+    /// in the model folders.
+    pub fn soulx_singer_svc(&self) -> Option<PathBuf> {
+        let file = SOULX_SINGER_SVC.files[0].name;
+        if let Some(p) = self.model_files.get(&own_key(SOULX_SINGER_SVC.id, file)).filter(|p| p.is_file()) {
+            return Some(p.clone());
+        }
+        if SOULX_SINGER_SVC.missing(&self.models_dir).is_empty() {
+            return Some(SOULX_SINGER_SVC.file(&self.models_dir, file));
+        }
+        crate::soulx_singer::find_model(&self.own_weights())
+    }
+
+    /// Qwen3-TTS 1.7B VoiceDesign (docs/music-studio.md#voice-designer): an own override, artlab's download, or
+    /// auto-discovered in the model folders.
+    pub fn qwen3_tts_voicedesign(&self) -> Option<PathBuf> {
+        let file = QWEN3_TTS_VOICEDESIGN.files[0].name;
+        if let Some(p) = self.model_files.get(&own_key(QWEN3_TTS_VOICEDESIGN.id, file)).filter(|p| p.is_file()) {
+            return Some(p.clone());
+        }
+        if QWEN3_TTS_VOICEDESIGN.missing(&self.models_dir).is_empty() {
+            return Some(QWEN3_TTS_VOICEDESIGN.file(&self.models_dir, file));
+        }
+        crate::qwen3_tts::find_voicedesign_model(&self.own_weights())
+    }
+
     /// What describes pictures: the helper, else the Qwen3-VL 8B that is Qwen-Image's text encoder (a GGUF with
     /// its mmproj).
     pub fn describer(&self) -> Option<HelperModel> {
@@ -2638,6 +2699,20 @@ pub fn status(s: &Settings) -> Vec<ComponentStatus> {
         if set.id == BS_ROFORMER_SW.id
             && !missing.is_empty()
             && let Some(own) = crate::bs_roformer::find_model(&r.own_weights())
+        {
+            missing.clear();
+            route = format!("your own file {}", own.display());
+        }
+        if set.id == SOULX_SINGER_SVC.id
+            && !missing.is_empty()
+            && let Some(own) = crate::soulx_singer::find_model(&r.own_weights())
+        {
+            missing.clear();
+            route = format!("your own file {}", own.display());
+        }
+        if set.id == QWEN3_TTS_VOICEDESIGN.id
+            && !missing.is_empty()
+            && let Some(own) = crate::qwen3_tts::find_voicedesign_model(&r.own_weights())
         {
             missing.clear();
             route = format!("your own file {}", own.display());

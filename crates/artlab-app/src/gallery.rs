@@ -466,8 +466,11 @@ fn card(
         ui.painter().text(mark.center(), Align2::CENTER_CENTER, icon::EYE_SLASH, egui::FontId::proportional(13.0), theme::OVER);
     }
     let stems_status = (a.want == Want::Music).then(|| a.stems_status()).flatten();
+    let voice_info = (a.want == Want::Music)
+        .then(|| pic.and_then(|p| studio.meta.record(p)).and_then(|r| crate::music_studio::voice_convert_info(&r.settings)))
+        .flatten();
+    let mut bottom_left_x = if a.hidden { 34.0 } else { 6.0 };
     if let Some(st) = &stems_status {
-        let x_off = if a.hidden { 34.0 } else { 6.0 };
         let (label, ink, border) = match st {
             artlab_core::StemsStatus::Current { count, .. } => (format!("{} {count}", icon::ARROWS_SPLIT), theme::OVER, None),
             artlab_core::StemsStatus::Outdated { .. } => {
@@ -475,12 +478,26 @@ fn card(
             }
         };
         let g = ui.painter().layout_no_wrap(label, egui::FontId::proportional(10.0), ink);
-        let pill = egui::Rect::from_min_size(img.left_bottom() + vec2(x_off, -26.0), g.size() + vec2(10.0, 6.0));
+        let pill = egui::Rect::from_min_size(img.left_bottom() + vec2(bottom_left_x, -26.0), g.size() + vec2(10.0, 6.0));
         ui.painter().rect_filled(pill, 5, theme::shade(215));
         if let Some(bc) = border {
             ui.painter().rect_stroke(pill, 5, Stroke::new(1.0, bc), egui::StrokeKind::Inside);
         }
         ui.painter().galley(pill.min + vec2(5.0, 3.0), g, ink);
+        bottom_left_x += pill.width() + 4.0;
+    }
+    if voice_info.is_some() {
+        let g = ui.painter().layout_no_wrap(icon::MICROPHONE.to_string(), egui::FontId::proportional(10.5), theme::OVER);
+        let sz = g.size() + vec2(10.0, 6.0);
+        let play_left = img.max.x - if in_films { 88.0 } else { 38.0 };
+        let pos = if img.min.x + bottom_left_x + sz.x <= play_left {
+            img.left_bottom() + vec2(bottom_left_x, -26.0)
+        } else {
+            img.min + vec2(6.0, 30.0)
+        };
+        let pill = egui::Rect::from_min_size(pos, sz);
+        ui.painter().rect_filled(pill, 5, theme::shade(215));
+        ui.painter().galley(pill.min + vec2(5.0, 3.0), g, theme::OVER);
     }
     if let Some(b) = badge(studio, a) {
         let g = ui.painter().layout_no_wrap(b.to_string(), egui::FontId::proportional(10.5), theme::OVER);
@@ -511,12 +528,18 @@ fn card(
         } else if let Some(st) = &stems_status {
             match st {
                 artlab_core::StemsStatus::Current { count, .. } => {
-                    (format!("{n} ver · {count} stems"), if busy { *ACCENT } else { *TEXT3 })
+                    if let Some(vc) = &voice_info {
+                        (format!("{n} ver · {} {}", icon::MICROPHONE, vc.voice_name), if busy { *ACCENT } else { *TEXT3 })
+                    } else {
+                        (format!("{n} ver · {count} stems"), if busy { *ACCENT } else { *TEXT3 })
+                    }
                 }
                 artlab_core::StemsStatus::Outdated { .. } => {
                     (format!("{n} ver · stems outdated"), if busy { *ACCENT } else { *theme::WARN })
                 }
             }
+        } else if let Some(vc) = &voice_info {
+            (format!("{n} ver · {} {}", icon::MICROPHONE, vc.voice_name), if busy { *ACCENT } else { *TEXT3 })
         } else {
             (format!("{n} version{}", if n == 1 { "" } else { "s" }), if busy { *ACCENT } else { *TEXT3 })
         }
@@ -547,6 +570,9 @@ fn card(
         crate::video_studio::films::film_told(a)
     } else {
         let mut s = if a.description.is_empty() { a.name.clone() } else { a.description.clone() };
+        if let Some(vc) = &voice_info {
+            s.push_str(&format!("\nVoice converted: {} ({})", vc.voice_name, vc.detail()));
+        }
         if let Some(st) = &stems_status {
             match st {
                 artlab_core::StemsStatus::Current { number, count, .. } => {
@@ -700,6 +726,11 @@ fn card(
                 studio.music.separate.external = None;
                 studio.music.separate.show_source = false;
                 studio.music.tool = crate::music_studio::MusicTool::Separate;
+                crate::image_studio::set_mode(studio, Mode::Music);
+                ui.close();
+            }
+            if stems_status.is_some() && ui.button(format!("{}  Convert voice", icon::MICROPHONE)).clicked() {
+                crate::music_studio::open_voice_convert(studio, &a.id, None);
                 crate::image_studio::set_mode(studio, Mode::Music);
                 ui.close();
             }

@@ -32,7 +32,15 @@ pub use artlab_engines::catalog::{self, human_bytes};
 pub use artlab_engines::catalog::{ENGINES_GONE, Kind as ComponentKind};
 pub use artlab_engines::disk;
 pub use artlab_engines::film::{FilmCodec, FilmQuality};
+pub use artlab_engines::qwen3_tts::{
+    DEFAULT_REPETITION_PENALTY as VOICE_REP_PENALTY, DEFAULT_TEMPERATURE as VOICE_TEMPERATURE, DEFAULT_TOP_K as VOICE_TOP_K,
+    DEFAULT_TOP_P as VOICE_TOP_P, LANGUAGES as VOICE_LANGUAGES,
+};
 pub use artlab_engines::sd_server::Lora;
+pub use artlab_engines::soulx_singer::{
+    DEFAULT_GUIDANCE as SVC_GUIDANCE, DEFAULT_STEPS as SVC_STEPS, MAX_PITCH_SHIFT as SVC_MAX_PITCH, MAX_REF_SECONDS as SVC_MAX_REF_SECONDS,
+    MIN_PITCH_SHIFT as SVC_MIN_PITCH,
+};
 pub use artlab_engines::ultratex::VIEW_SIZES as TEXTURE_VIEW_SIZES;
 pub use artlab_engines::video::ffmpeg::{FinishSpec as FinishVideo, Probe as VideoProbe, Soundtrack, probe as probe_video};
 pub use artlab_geo::studio::Margins;
@@ -46,6 +54,10 @@ pub use steps::separate::{self, AUDIO_EXTS, SEPARATING, SeparateJob, SeparatedOu
 pub use steps::timing::Subject;
 pub use steps::video::{self, Line as VideoLine, RefKind, VideoJob, VideoTool};
 pub use steps::video_edit;
+pub use steps::voice::{
+    self as voice, CONVERTING_VOICE, ConvertedOutput, DEFAULT_SAMPLE_TEXT, DESIGNING_VOICE, IMPORTING_VOICE, VoiceConvertJob,
+    VoiceDesignJob, VoiceImportJob,
+};
 pub use steps::words::{self as words, MusicBrief, PromptKind, RecordBrief, Whose, Words, WordsJob, WordsTask};
 pub use steps::{
     FixPreview, FrontReport, GameReadyReport, LatoReach, LodReport, ModelDetail, MoveJob, MoveReport, PropReport, RigLabels, RigReport,
@@ -69,6 +81,8 @@ pub enum EventKind {
     StepDone(Step),
     /// A new move was made into the Library (its id).
     MoveMade(String),
+    /// A new or updated voice profile was saved in the Library (its id).
+    VoiceMade(String),
     /// A live preview of the picture being drawn (PNG bytes; sd.cpp's rough latent projection) at this step.
     Preview {
         step: u32,
@@ -387,6 +401,16 @@ enum GpuTask {
         job: Box<SeparateJob>,
         hide: bool,
     },
+    VoiceDesign {
+        id: TaskId,
+        job: Box<VoiceDesignJob>,
+        hide: bool,
+    },
+    VoiceConvert {
+        id: TaskId,
+        job: Box<VoiceConvertJob>,
+        hide: bool,
+    },
     /// Stop the Image studio's sd-server (its log lies in the encrypted folder, docs/hidden-assets.md#encryption).
     StopServer,
 }
@@ -530,6 +554,8 @@ impl Runner {
                     GpuTask::Extract { id, job, hide } => run_extract(&s, &mut studio, id, &job, hide).await,
                     GpuTask::Music { id, asset, job } => run_music(&s, &mut blend, id, &asset, &job).await,
                     GpuTask::Separate { id, job, hide } => run_separate(&s, id, &job, hide).await,
+                    GpuTask::VoiceDesign { id, job, hide } => run_voice_design(&s, id, &job, hide).await,
+                    GpuTask::VoiceConvert { id, job, hide } => run_voice_convert(&s, id, &job, hide).await,
                     GpuTask::Video { id, asset, job } => run_video(&s, id, &asset, &job).await,
                     GpuTask::FilmShot { id, film, clip_id, asset } => run_film_shot(&s, id, &film, &clip_id, &asset).await,
                     // It was stopped above, or is here: its log lies in the encrypted folder.
@@ -605,6 +631,14 @@ impl Runner {
 
     pub fn estimate_separate(&self, job: &SeparateJob) -> Estimate {
         self.estimate(|s, r| steps::timing::separate(s, r, job))
+    }
+
+    pub fn estimate_voice_design(&self, job: &VoiceDesignJob) -> Estimate {
+        self.estimate(|s, r| steps::timing::voice_design(s, r, job))
+    }
+
+    pub fn estimate_voice_convert(&self, job: &VoiceConvertJob) -> Estimate {
+        self.estimate(|s, r| steps::timing::voice_convert(s, r, job))
     }
 
     /// The prompt helper; the pictures it will read don't count.
@@ -1201,6 +1235,82 @@ impl Runner {
         steps::separate::mix_stems(&self.library().hiding(hide), base_name, tracks, from_asset)
     }
 
+    /// Synthesize a custom voice with Qwen3-TTS 1.7B VoiceDesign on the GPU queue (docs/music-studio.md#voice-designer).
+    /// Emits `VoiceMade(voice_id)` when saved.
+    pub fn design_voice(&self, job: VoiceDesignJob) -> Result<TaskId> {
+        if job.instruct.trim().is_empty() {
+            bail!("Describe the voice you want to design first.");
+        }
+        let id = self.new_id();
+        self.shared.begin(id, format!("{job:?}"));
+        self.shared.emit(id, DESIGNING_VOICE, None, None, EventKind::Queued);
+        let hide = self.shared.hide_new.load(Ordering::Relaxed);
+        self.enqueue_gpu(id, DESIGNING_VOICE, None, None, GpuTask::VoiceDesign { id, job: Box::new(job), hide })?;
+        Ok(id)
+    }
+
+    /// Import an existing audio sample (or a separated vocal stem) as a reusable Voice beside the GPU queue.
+    /// Emits `VoiceMade(voice_id)` when saved.
+    pub fn import_voice(&self, job: VoiceImportJob) -> Result<TaskId> {
+        if !job.source.is_file() {
+            bail!("Voice sample not found: {}", job.source.display());
+        }
+        let id = self.new_id();
+        let hide = self.shared.hide_new.load(Ordering::Relaxed);
+        self.shared.begin(id, format!("{job:?}"));
+        let cancel = self.shared.token(id);
+        let s = self.shared.clone();
+        s.emit(id, IMPORTING_VOICE, None, None, EventKind::Started);
+        self.rt.spawn(async move {
+            let lib = s.library_for(id).hiding(hide);
+            match steps::voice::run_import(&lib, &job, &cancel).await {
+                Ok(profile) => {
+                    s.emit(id, IMPORTING_VOICE, None, None, EventKind::VoiceMade(profile.id));
+                    s.emit(id, IMPORTING_VOICE, None, None, EventKind::Finished);
+                }
+                Err(e) if e.downcast_ref::<Cancelled>().is_some() => s.emit(id, IMPORTING_VOICE, None, None, EventKind::Cancelled),
+                Err(e) => s.emit(id, IMPORTING_VOICE, None, None, EventKind::Failed(format!("{e:#}"))),
+            }
+            s.forget(id);
+        });
+        Ok(id)
+    }
+
+    /// Convert an isolated vocal stem to a target voice with SoulX-Singer SVC on the GPU queue
+    /// (docs/music-studio.md#voice-conversion). Emits `StepDone(Step::Music)` for the song when saved.
+    pub fn convert_voice(&self, job: VoiceConvertJob) -> Result<TaskId> {
+        if !job.vocals.is_file() {
+            bail!("Isolated vocals stem not found: {}. Separate the song first.", job.vocals.display());
+        }
+        if !job.voice_ref.is_file() {
+            bail!("Target voice sample not found: {}", job.voice_ref.display());
+        }
+        let id = self.new_id();
+        let asset = job.source_asset.clone();
+        self.shared.begin(id, format!("{job:?}"));
+        self.shared.emit(id, CONVERTING_VOICE, asset.as_deref(), None, EventKind::Queued);
+        let hide = self.shared.hide_new.load(Ordering::Relaxed);
+        self.enqueue_gpu(id, CONVERTING_VOICE, asset.as_deref(), None, GpuTask::VoiceConvert { id, job: Box::new(job), hide })?;
+        Ok(id)
+    }
+
+    /// Every saved reusable voice in the library.
+    pub fn list_voices(&self, include_hidden: bool) -> Vec<(artlab_core::VoiceProfile, PathBuf)> {
+        artlab_core::voices::list(&self.library(), include_hidden)
+    }
+
+    pub fn rename_voice(&self, id: &str, name: &str) -> Result<artlab_core::VoiceProfile> {
+        artlab_core::voices::rename(&self.library(), id, name)
+    }
+
+    pub fn update_voice_details(&self, id: &str, text: String, notes: String) -> Result<artlab_core::VoiceProfile> {
+        artlab_core::voices::update_details(&self.library(), id, text, notes)
+    }
+
+    pub fn delete_voice(&self, id: &str) -> Result<()> {
+        artlab_core::voices::delete(&self.library(), id)
+    }
+
     /// Bring in an audio file of the person's own as a new music asset, converted to WAV beside the GPU queue.
     pub fn import_music(&self, src: &Path) -> Result<(Asset, TaskId)> {
         steps::separate::importable(src)?;
@@ -1655,6 +1765,51 @@ async fn run_separate(s: &Shared, id: TaskId, job: &SeparateJob, hide: bool) {
         }
         Err(e) if e.downcast_ref::<Cancelled>().is_some() => s.emit(id, SEPARATING, src_asset, None, EventKind::Cancelled),
         Err(e) => s.emit(id, SEPARATING, src_asset, None, EventKind::Failed(format!("{e:#}"))),
+    }
+    s.forget(id);
+}
+
+async fn run_voice_design(s: &Shared, id: TaskId, job: &VoiceDesignJob, hide: bool) {
+    let cancel = s.token(id);
+    let lib = s.library_for(id).hiding(hide);
+    s.emit(id, DESIGNING_VOICE, None, None, EventKind::Started);
+    let settings = s.settings();
+    let r = artlab_engines::catalog::Resolved::new(&settings);
+    let work = steps::timing::voice_design(&settings, &r, job);
+    let expect = s.estimate(&work).seconds;
+    let mut on = |p: Progress| s.emit(id, DESIGNING_VOICE, None, None, EventKind::Progress(p));
+    let started = std::time::Instant::now();
+    match steps::voice::run_design(&r, &settings, &lib, job, expect, &mut on, &cancel).await {
+        Ok(profile) => {
+            s.took(work, started.elapsed().as_secs_f64());
+            s.emit(id, DESIGNING_VOICE, None, None, EventKind::VoiceMade(profile.id));
+            s.emit(id, DESIGNING_VOICE, None, None, EventKind::Finished);
+        }
+        Err(e) if e.downcast_ref::<Cancelled>().is_some() => s.emit(id, DESIGNING_VOICE, None, None, EventKind::Cancelled),
+        Err(e) => s.emit(id, DESIGNING_VOICE, None, None, EventKind::Failed(format!("{e:#}"))),
+    }
+    s.forget(id);
+}
+
+async fn run_voice_convert(s: &Shared, id: TaskId, job: &VoiceConvertJob, hide: bool) {
+    let cancel = s.token(id);
+    let lib = s.library_for(id).hiding(hide);
+    let src_asset = job.source_asset.as_deref();
+    s.emit(id, CONVERTING_VOICE, src_asset, None, EventKind::Started);
+    let settings = s.settings();
+    let r = artlab_engines::catalog::Resolved::new(&settings);
+    let work = steps::timing::voice_convert(&settings, &r, job);
+    let expect = s.estimate(&work).seconds;
+    let mut on = |p: Progress| s.emit(id, CONVERTING_VOICE, src_asset, None, EventKind::Progress(p));
+    let mut made = |a: &AssetId| s.emit(id, CONVERTING_VOICE, Some(a), Some(Step::Music), EventKind::StepDone(Step::Music));
+    let started = std::time::Instant::now();
+    match steps::voice::run_convert(&r, &settings, &lib, job, expect, &mut on, &mut made, &cancel).await {
+        Ok(out) => {
+            s.took(work, started.elapsed().as_secs_f64());
+            s.emit(id, CONVERTING_VOICE, Some(&out.asset), Some(Step::Music), EventKind::Finished);
+        }
+        Err(e) if e.downcast_ref::<Cancelled>().is_some() => s.emit(id, CONVERTING_VOICE, src_asset, None, EventKind::Cancelled),
+        Err(e) => s.emit(id, CONVERTING_VOICE, src_asset, None, EventKind::Failed(format!("{e:#}"))),
     }
     s.forget(id);
 }

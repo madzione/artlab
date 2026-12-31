@@ -2,7 +2,6 @@
 //! V1 Flash through audio.cpp. One press is one or more tries: one music asset, each try a version, seeds in a row.
 
 use artlab_core::plan::Step;
-use artlab_core::provenance::Record;
 use artlab_core::records::{Joined, RecordInfo, join_words};
 use artlab_core::{Asset, AssetId};
 use artlab_engines::audiocpp::{self, MAX_SECONDS, MIN_SECONDS};
@@ -657,7 +656,7 @@ fn song(ui: &mut egui::Ui, studio: &mut Studio) {
 /// The job of the version in the player, if it has one.
 fn shown_job(studio: &Studio) -> Option<MusicJob> {
     let (_, file) = super::shown(studio)?;
-    let rec = Record::read(&file?.1)?;
+    let rec = artlab_pipeline::music::origin_record(&file?.1)?;
     MusicJob::from_record(&rec.settings)
 }
 
