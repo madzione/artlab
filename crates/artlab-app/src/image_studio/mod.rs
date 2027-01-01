@@ -14,6 +14,9 @@ pub(crate) mod generate;
 mod helper;
 mod inpaint;
 pub(crate) mod sketch;
+pub(crate) mod style_picker;
+pub(crate) mod styles;
+mod styles_stage;
 
 use artlab_core::settings::SetModel;
 use std::path::PathBuf;
@@ -44,6 +47,9 @@ pub use extract::{ExtractForm, Extracted};
 pub use finish::FinishForm;
 pub use generate::GenerateForm;
 pub use inpaint::InpaintForm;
+pub(crate) use style_picker::window as style_picker_window;
+pub use styles::StyleForm;
+pub(crate) use styles::{event as style_event, save_picture_as_style};
 
 /// The Image studio's rail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -55,15 +61,18 @@ pub enum PicTool {
     Compose,
     Extend,
     Extract,
+    Styles,
     Finish,
 }
 
 impl PicTool {
-    pub const ALL: [PicTool; 7] = [Self::Generate, Self::Edit, Self::Inpaint, Self::Compose, Self::Extend, Self::Extract, Self::Finish];
+    pub const ALL: [PicTool; 8] =
+        [Self::Generate, Self::Edit, Self::Inpaint, Self::Compose, Self::Extend, Self::Extract, Self::Styles, Self::Finish];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Extract => "Extract",
+            Self::Styles => "Styles",
             Self::Finish => "Finish",
             t => t.tool().map_or("", |t| t.label()),
         }
@@ -72,6 +81,7 @@ impl PicTool {
     pub fn key(self) -> &'static str {
         match self {
             Self::Extract => "extract",
+            Self::Styles => "styles",
             Self::Finish => "finish",
             t => t.tool().map_or("", |t| t.key()),
         }
@@ -81,7 +91,7 @@ impl PicTool {
         Self::ALL.into_iter().find(|t| t.key() == s)
     }
 
-    /// The pipeline's tool (Extract has a run of its own, Finish several: upscale, cut-out and save).
+    /// The pipeline's tool (Extract and Styles have runs of their own, Finish several: upscale, cut-out and save).
     pub fn tool(self) -> Option<ImageTool> {
         match self {
             Self::Generate => Some(ImageTool::Generate),
@@ -89,7 +99,7 @@ impl PicTool {
             Self::Inpaint => Some(ImageTool::Inpaint),
             Self::Compose => Some(ImageTool::Compose),
             Self::Extend => Some(ImageTool::Extend),
-            Self::Extract | Self::Finish => None,
+            Self::Extract | Self::Styles | Self::Finish => None,
         }
     }
 
@@ -101,18 +111,20 @@ impl PicTool {
             Self::Compose => icon::STACK,
             Self::Extend => icon::CORNERS_OUT,
             Self::Extract => icon::SELECTION_PLUS,
+            Self::Styles => icon::PALETTE,
             Self::Finish => icon::MAGIC_WAND,
         }
     }
 
     pub fn hint(self) -> &'static str {
         match self {
-            Self::Generate => "Pictures from a description or a sketch",
+            Self::Generate => "Pictures from a description, sketch, or saved art style",
             Self::Edit => "Change a picture by a sentence, with marks drawn on it",
             Self::Inpaint => "Redraw only a painted area",
             Self::Compose => "Up to 10 pictures into one",
             Self::Extend => "Draw past the edges",
             Self::Extract => "Persons, animals and objects as pictures of their own",
+            Self::Styles => "Art style library with generated or imported reference images",
             Self::Finish => "Bigger, cut out, saved",
         }
     }
@@ -138,6 +150,13 @@ pub struct PicState {
     pub extracted: Option<Extracted>,
     /// Extract's searches and runs, so messages of ones from before everything was cleared say nothing.
     pub extract_tasks: Vec<TaskId>,
+    pub style_form: StyleForm,
+    /// Saved reusable art styles cached from the library (refreshed on asset/style changes, never read per frame).
+    pub styles: Vec<(artlab_core::ArtStyle, Vec<PathBuf>)>,
+    /// Active art style generation / import tasks.
+    pub style_tasks: Vec<TaskId>,
+    /// Floating Visual Art Style Browser modal (shared with 3D › Picture too).
+    pub style_picker: Option<style_picker::StylePickerModal>,
     pub finish: FinishForm,
     /// The asset whose picture is on the canvas, and the version shown (None: its current one).
     pub shown: Option<(String, Option<usize>)>,
@@ -165,6 +184,10 @@ impl PicState {
             extract: ExtractForm::default(),
             extracted: None,
             extract_tasks: Vec::new(),
+            style_form: StyleForm::default(),
+            styles: Vec::new(),
+            style_tasks: Vec::new(),
+            style_picker: None,
             finish: FinishForm::default(),
             shown: None,
             tab: GalleryTab::Gallery,
@@ -307,6 +330,38 @@ pub(crate) fn leave_out(ui: &mut egui::Ui, negative: &mut Option<String>, live: 
 /// The words a job leaves out: none when there is no negative pass, so the record doesn't claim them.
 pub(crate) fn negative_words(negative: &Option<String>, live: bool) -> String {
     negative.as_deref().filter(|_| live).map_or_else(String::new, |n| n.trim().to_string())
+}
+
+/// The person's own "Leave out" words from a provenance record, excluding any art-style negative words
+/// appended automatically at generation time. Handles both new records (`typed_negative`) and older records
+/// written before `typed_negative` existed.
+pub(super) fn user_negative(s: &serde_json::Value) -> Option<String> {
+    if let Some(typed) = s.get("typed_negative").and_then(|v| v.as_str()) {
+        let t = typed.trim();
+        return (!t.is_empty()).then(|| t.to_string());
+    }
+    let raw = s["negative_prompt"].as_str()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    // Legacy record written before `typed_negative`: strip the built-in style's negative if it was appended.
+    if let Some(style_id) = s["style_id"].as_str().filter(|id| !id.is_empty())
+        && let Some(preset) = artlab_core::styles::find_preset(style_id)
+    {
+        let sn = preset.negative.trim();
+        if !sn.is_empty() {
+            if raw.eq_ignore_ascii_case(sn) {
+                return None;
+            }
+            let suffix = format!(", {sn}");
+            let split = raw.len().saturating_sub(suffix.len());
+            if raw.len() > suffix.len() && raw.is_char_boundary(split) && raw[split..].eq_ignore_ascii_case(&suffix) {
+                let head = raw[..split].trim();
+                return (!head.is_empty()).then(|| head.to_string());
+            }
+        }
+    }
+    Some(raw.to_string())
 }
 
 /// Queue `jobs` (tries) into the picture asset `into` (or a new one made by the first), put it on the
@@ -630,7 +685,7 @@ fn rail(root: &mut egui::Ui, studio: &mut Studio) {
             if r.on_hover_text(t.hint()).clicked() {
                 studio.pics.tool = t;
             }
-            if i == 5 {
+            if i == 6 {
                 ui.add_space(2.0);
                 ui.separator();
             }
@@ -647,6 +702,7 @@ fn panel(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Context) {
         PicTool::Compose => compose::panel(ui, studio, ctx),
         PicTool::Extend => extend::panel(ui, studio, ctx),
         PicTool::Extract => extract::panel(ui, studio, ctx),
+        PicTool::Styles => styles::panel(ui, studio, ctx),
         PicTool::Finish => finish::panel(ui, studio, ctx),
     }
 }
@@ -681,6 +737,35 @@ pub(crate) fn files_picked(studio: &mut Studio, purpose: &crate::state::FilePurp
             if let Some(p) = files.first() {
                 helper::describe(studio, p.clone());
             }
+        }
+        FilePurpose::DescribeStyle(target) => {
+            if let Some(p) = files.first() {
+                styles::describe_style(studio, p.clone(), *target);
+            }
+        }
+        FilePurpose::StyleRef => {
+            let f = &mut studio.pics.style_form;
+            f.tab = styles::StyleTab::Import;
+            for p in files {
+                if f.import_sources.len() >= artlab_core::styles::MAX_REFS {
+                    break;
+                }
+                let label = p.file_stem().map(|s| s.to_string_lossy().replace(['_', '-'], " ")).unwrap_or_else(|| "Reference".into());
+                if f.import_name.trim().is_empty() {
+                    f.import_name = label.clone();
+                }
+                f.import_sources.push((p, None, label));
+            }
+        }
+        FilePurpose::AddStyleRef(style_id) => {
+            let sources: Vec<_> = files
+                .into_iter()
+                .map(|p| {
+                    let label = p.file_stem().map(|s| s.to_string_lossy().replace(['_', '-'], " ")).unwrap_or_else(|| "Reference".into());
+                    (p, None, label)
+                })
+                .collect();
+            styles::import_refs_into(studio, style_id.clone(), sources);
         }
         _ => {}
     }

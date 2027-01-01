@@ -4,6 +4,9 @@ Copyright 2026 the artlab authors. Licensed under the Apache License, Version 2.
 The preset moves (assets/motions) were made for artlab with NVIDIA Kimodo (NVIDIA Open Model License;
 NVIDIA claims no ownership of outputs).
 
+The bundled starter art style reference images (assets/styles) were made for artlab with Qwen-Image 2.1
+(Qwen Research License; generated pictures are not covered by the model licence).
+
 The engines artlab runs are programs of their own, built from the commits and patches in
 crates/artlab-engines/. A release holds them in engines/, each with its licence texts in licences/;
 engines/SOURCES.md names every source. Two are GPL as built: wtivo-cli (GPL-3.0-or-later, through CGAL)

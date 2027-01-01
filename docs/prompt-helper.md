@@ -8,6 +8,7 @@ llama.cpp. Without it everything works; you write the prompts yourself.
 | **Improve wording** | Image, Music, Video | turns a short idea into the kind of prompt the model likes |
 | **Change wording…** | under every prompt | changes one thing and keeps the rest word for word |
 | **Describe a picture… / a video… / a song…** | Image, Video, Music | writes a prompt from something you have |
+| **Extract style from picture…** | Image › Styles | extracts strictly the visual art style (medium, brushwork, palette, lighting, texture), ignoring the subject |
 | **Write lyrics**, **Shorten**, **Extend** | Music | lyrics sized to the song's length |
 | **Suggest songs…**, **Blend**, cover ideas | Records | see [music-studio.md](music-studio.md#records) |
 
@@ -21,7 +22,7 @@ them for loading.
 The helper answers **without thinking**. With it, a description took 96 s instead of 10 and was no better. Writing new lyrics runs at temperature 0.95 with a fresh random seed and a varied songwriting angle (while *Shorten* and *Extend* stay at 0.7); pressing *Write lyrics* again keeps your original theme and steers away from earlier drafts instead of echoing them.
 
 For pictures it follows Qwen's own rewriting instructions (Qwen Research License), with artlab's additions: keep what was asked for, answer in the
-language of the request, and spell edits out. For video it writes the labelled form the video model was trained on.
+language of the request, and spell edits out. When an **Art style** is selected in Image › Generate, Edit, or Compose (or `--style` is passed to `image words`), the helper writes a **style-neutral** scene description (stripping any photographic, camera, or medium words) so you can freely switch between art styles at generation time without re-running *Improve wording*. For video it writes the labelled form the video model was trained on.
 
 ## Change wording from the result
 

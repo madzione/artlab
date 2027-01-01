@@ -65,6 +65,7 @@ pub mod records;
 pub mod seen;
 pub mod separate;
 mod sheet;
+pub mod styles;
 pub mod video;
 pub mod video_edit;
 pub mod voice;
@@ -200,9 +201,33 @@ async fn picture(
     ensure!(!asset.prompt.trim().is_empty(), "This asset has no description to draw from.");
     let drawer = Editor::picture(r, s, opts.picture_model, asset.want == Want::Picture)?;
     let tw = opts.picture.clone().unwrap_or_default();
+    let has_style = !tw.style_refs.is_empty() || !tw.style_description.trim().is_empty();
+    let work = if has_style && drawer.is_qwen() && !tw.style_refs.is_empty() { Some(work_dir(lib, asset)?) } else { None };
+    let (extra_references, ref_image_pixels) = if let Some(wdir) = &work {
+        let upright = artlab_geo::picture::upright_all(&tw.style_refs, wdir, "pic-style-ref")?;
+        let cap = match tw.style_follow {
+            image_studio::StyleFollow::Strong => image_studio::STYLE_STRONG_REF_PIXELS,
+            image_studio::StyleFollow::Balanced => image_studio::STYLE_BALANCED_REF_PIXELS,
+            image_studio::StyleFollow::Subtle => image_studio::STYLE_SUBTLE_REF_PIXELS,
+        };
+        let per = (image_studio::COMPOSE_REF_PIXELS / upright.len().max(1) as u64).min(cap) as u32;
+        (upright, per)
+    } else {
+        (Vec::new(), 0)
+    };
+    let prompt = if has_style {
+        if drawer.is_qwen() {
+            image_studio::style_prompt(&asset.prompt, &tw.style_description, extra_references.len(), tw.style_follow)
+        } else {
+            image_studio::style_prompt(&asset.prompt, &tw.style_description, 0, tw.style_follow)
+        }
+    } else {
+        asset.prompt.clone()
+    };
+    let negative_prompt = image_studio::merge_negative(tw.negative.as_deref().unwrap_or(""), &tw.style_negative);
     let req = PictureRequest {
-        prompt: asset.prompt.clone(),
-        negative_prompt: tw.negative.clone().unwrap_or_default(),
+        prompt,
+        negative_prompt,
         width: tw.width.unwrap_or(drawer.width),
         height: tw.height.unwrap_or(drawer.height),
         steps: tw.steps.unwrap_or(drawer.steps),
@@ -210,6 +235,8 @@ async fn picture(
         sampler: tw.sampler.clone().unwrap_or_else(|| drawer.sampler.clone()),
         seed: opts.seed.unwrap_or(asset.seed),
         output: out.clone(),
+        extra_references,
+        ref_image_pixels,
         model: drawer.model.clone(),
         ..Default::default()
     }
@@ -219,21 +246,33 @@ async fn picture(
     }
     run_sd(r, &req, &log, on, cancel).await?;
 
-    let mut rec = Record::new(
-        "picture",
-        "stable-diffusion.cpp sd-cli",
-        FileRef::of(&out)?,
-        &[drawer.component(), "stable-diffusion.cpp"],
-        serde_json::json!({
-            "prompt": req.prompt, "width": req.width, "height": req.height, "steps": req.steps,
-            "cfg_scale": req.cfg_scale, "sampler": req.sampler, "seed": req.seed, "description": asset.description,
-            "negative_prompt": req.negative_prompt,
-            "picture_model": drawer.name(), "fallback": drawer.fallback,
-        }),
-    );
+    let mut settings = serde_json::json!({
+        "prompt": req.prompt, "width": req.width, "height": req.height, "steps": req.steps,
+        "cfg_scale": req.cfg_scale, "sampler": req.sampler, "seed": req.seed, "description": asset.description,
+        "negative_prompt": req.negative_prompt,
+        "typed_negative": tw.negative.as_deref().unwrap_or("").trim(),
+        "picture_model": drawer.name(), "fallback": drawer.fallback,
+    });
+    if has_style {
+        if let Some(id) = &tw.style_id {
+            settings["style_id"] = id.clone().into();
+        }
+        if !tw.style_name.trim().is_empty() {
+            settings["style_name"] = tw.style_name.clone().into();
+        }
+        settings["style_follow"] = tw.style_follow.key().into();
+    }
+    let mut rec =
+        Record::new("picture", "stable-diffusion.cpp sd-cli", FileRef::of(&out)?, &[drawer.component(), "stable-diffusion.cpp"], settings);
     rec.engine_version = Some(SD_VULKAN.version.into());
-    // No reference picture, so Qwen3-VL's vision projector isn't loaded.
-    rec.models = drawer.models().into_iter().filter(|m| m.role != "vision projector").collect();
+    let used_vision = !req.extra_references.is_empty();
+    rec.models = drawer.models().into_iter().filter(|m| used_vision || m.role != "vision projector").collect();
+    if used_vision {
+        for p in &tw.style_refs {
+            rec.inherit_licences(p);
+            rec.inputs.push(FileRef::of(p)?);
+        }
+    }
     rec.write()?;
     Ok(rel)
 }

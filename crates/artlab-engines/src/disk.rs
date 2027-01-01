@@ -119,6 +119,8 @@ pub fn usage(s: &Settings, library: &Library, assets: &[Asset]) -> DiskUse {
     out.made.entry(None).or_default().add(folder_size(&library.root().join(OWN_DIR)), away);
     // Saved voices of the Music studio.
     out.made.entry(Some(SetModel::AceMusic)).or_default().add(folder_size(&library.root().join(artlab_core::voices::VOICES_DIR)), away);
+    // Saved art styles of the Image studio.
+    out.made.entry(Some(SetModel::QwenImage)).or_default().add(folder_size(&library.root().join(artlab_core::styles::STYLES_DIR)), away);
     out.free = free(&base).map(|n| (n, mount_of(&base)));
     out
 }

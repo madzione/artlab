@@ -365,10 +365,13 @@ pub(super) fn run(studio: &mut Studio) {
 pub fn parameters(s: &serde_json::Value) -> String {
     let words = s["typed"].as_str().or(s["prompt"].as_str()).unwrap_or("").trim().to_string();
     let mut out = words;
-    if let Some(n) = s["negative_prompt"].as_str().filter(|n| !n.is_empty()) {
-        out.push_str(&format!("\nNegative prompt: {n}"));
+    if let Some(n) = s["typed_negative"].as_str().or(s["negative_prompt"].as_str()).filter(|n| !n.trim().is_empty()) {
+        out.push_str(&format!("\nNegative prompt: {}", n.trim()));
     }
     let mut parts = Vec::new();
+    if let Some(st) = s["style_name"].as_str().filter(|n| !n.trim().is_empty()) {
+        parts.push(format!("Style: {}", st.trim()));
+    }
     if let Some(n) = s["steps"].as_u64() {
         parts.push(format!("Steps: {n}"));
     }

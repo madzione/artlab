@@ -158,6 +158,19 @@ fn in_use(studio: &Studio, a: &Asset) -> bool {
             .any(|w| words(w))
         || p.form.sketch.base.as_deref().is_some_and(file)
         || p.form.draft.as_ref().is_some_and(|d| words(&d.prompt) || d.sketch.base.as_deref().is_some_and(file))
+        || p.style_form.import_sources.iter().any(|(f, aid, _)| file(f) || id(aid.as_deref()))
+        || [
+            &p.style_form.name,
+            &p.style_form.description,
+            &p.style_form.notes,
+            &p.style_form.import_name,
+            &p.style_form.import_description,
+            &p.style_form.import_notes,
+            &p.style_form.search,
+            &p.style_form.add_ref_subject,
+        ]
+        .into_iter()
+        .any(|w| words(w))
         || m.form.draft.as_ref().is_some_and(|d| words(&d.words))
         || m.form.lyrics_draft.as_ref().is_some_and(|d| words(&d.theme))
         || v.form.draft.as_ref().is_some_and(|d| words(&d.words))
@@ -175,6 +188,7 @@ fn clear(studio: &mut Studio, viewer: &mut ViewerState, ctx: &egui::Context) {
     crate::fix::close(studio);
     let p = &studio.pics;
     studio.pics = PicState { tool: p.tool, tab: p.tab, ..PicState::new() };
+    studio.pics.styles = studio.runner.list_styles(studio.show_hidden);
     let m = &mut studio.music;
     m.player.stop();
     m.waves.clear();
@@ -225,9 +239,13 @@ fn clear(studio: &mut Studio, viewer: &mut ViewerState, ctx: &egui::Context) {
     let gone: Vec<_> = studio.hidden.iter().map(|id| lib.dir(id)).collect();
     let found = lib.extract_work();
     let sketches = lib.sketch_work();
-    studio
-        .textures
-        .retain(|(file, _), _| !gone.iter().any(|d| file.starts_with(d)) && !file.starts_with(&found) && !file.starts_with(&sketches));
+    let vault_styles = lib.vault_styles_root();
+    studio.textures.retain(|(file, _), _| {
+        !gone.iter().any(|d| file.starts_with(d))
+            && !file.starts_with(&found)
+            && !file.starts_with(&sketches)
+            && !vault_styles.as_ref().is_some_and(|vs| file.starts_with(vs))
+    });
     // Every text box's Undo still has the words.
     ctx.data_mut(|d| d.remove_by_type::<egui::text_edit::TextEditState>());
 

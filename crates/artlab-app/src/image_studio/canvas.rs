@@ -18,6 +18,10 @@ const HEADER: f32 = 34.0;
 const STRIP: f32 = 96.0;
 
 pub(super) fn show(ui: &mut egui::Ui, studio: &mut Studio, viewer: &mut ViewerState, ctx: &egui::Context, rect: egui::Rect) {
+    if studio.pics.tool == PicTool::Styles {
+        super::styles_stage::stage(ui, studio, ctx, rect);
+        return;
+    }
     let area = rect.shrink2(vec2(20.0, 16.0));
     let Some((a, pic)) = shown(studio) else {
         if studio.pics.tool == PicTool::Generate && studio.pics.form.sketch.on {
@@ -46,6 +50,7 @@ pub(super) fn show(ui: &mut egui::Ui, studio: &mut Studio, viewer: &mut ViewerSt
         PicTool::Inpaint => super::inpaint::stage(ui, studio, ctx, &a, pic.as_ref(), task.as_ref(), stage),
         PicTool::Extend => super::extend::stage(ui, studio, ctx, &a, pic.as_ref(), task.as_ref(), stage),
         PicTool::Extract => super::extract::stage(ui, studio, ctx, &a, pic.as_ref(), task.as_ref(), stage),
+        PicTool::Styles => {}
         PicTool::Finish => super::finish::stage(ui, studio, ctx, &a, pic.as_ref(), task.as_ref(), stage),
         PicTool::Generate if studio.pics.form.sketch.on => {
             super::sketch::stage(ui, studio, ctx, Some(&a), pic.as_ref(), task.as_ref(), stage)
@@ -132,6 +137,9 @@ pub(crate) fn summary(s: &serde_json::Value) -> String {
     }
     if s["sketch_follow"].as_str().is_some() {
         parts.push("sketch".into());
+    }
+    if let Some(style) = s["style_name"].as_str().filter(|n| !n.trim().is_empty()) {
+        parts.push(format!("style: {style}"));
     }
     if let (Some(w), Some(h)) = (s["width"].as_u64(), s["height"].as_u64()) {
         parts.push(format!("{w}×{h}"));
@@ -294,7 +302,7 @@ pub(super) fn view(ui: &egui::Ui, studio: &mut Studio, resp: &egui::Response, st
 }
 
 /// The live preview for `task`, as a texture made once per step.
-fn preview(studio: &mut Studio, ctx: &egui::Context, task: artlab_pipeline::TaskId) -> Option<egui::TextureHandle> {
+pub(super) fn preview(studio: &mut Studio, ctx: &egui::Context, task: artlab_pipeline::TaskId) -> Option<egui::TextureHandle> {
     let (t, step, png) = studio.image_preview.clone()?;
     if t != task {
         return None;
@@ -377,7 +385,7 @@ fn one_more(studio: &Studio) -> Option<(&'static str, bool)> {
         PicTool::Inpaint => Some(("The same inpaint once more, with a new seed", !studio.pics.inpaint.sentence.trim().is_empty())),
         PicTool::Compose => Some(("The same composition once more, with a new seed", super::compose::has_result(studio))),
         PicTool::Extend => Some(("The same extension once more, with a new seed", studio.pics.extend.source.is_some())),
-        PicTool::Generate | PicTool::Extract | PicTool::Finish => None,
+        PicTool::Generate | PicTool::Extract | PicTool::Styles | PicTool::Finish => None,
     }
 }
 
@@ -454,7 +462,7 @@ fn tries(
                                 PicTool::Inpaint => super::inpaint::run(studio, true),
                                 PicTool::Compose => super::compose::run(studio, true),
                                 PicTool::Extend => super::extend::run(studio, true),
-                                PicTool::Generate | PicTool::Extract | PicTool::Finish => {}
+                                PicTool::Generate | PicTool::Extract | PicTool::Styles | PicTool::Finish => {}
                             }
                         }
                     }

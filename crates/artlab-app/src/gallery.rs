@@ -628,7 +628,11 @@ fn card(
         {
             let file = if a.want == Want::Picture { p.clone() } else { studio.runner.library().abs(a, a.current(Step::Picture).unwrap()) };
             if ui.button(format!("{}  Use in Compose", icon::STACK)).clicked() {
-                crate::image_studio::add_to_compose(studio, file, &a.name);
+                crate::image_studio::add_to_compose(studio, file.clone(), &a.name);
+                ui.close();
+            }
+            if ui.button(format!("{}  Save as art style…", icon::PALETTE)).clicked() {
+                crate::image_studio::save_picture_as_style(studio, file, Some(a.id.clone()), &a.name);
                 ui.close();
             }
         }

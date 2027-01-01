@@ -46,11 +46,14 @@ pub use artlab_engines::video::ffmpeg::{FinishSpec as FinishVideo, Probe as Vide
 pub use artlab_geo::studio::Margins;
 pub use steps::extract::{self, Click, ExtractJob, FindJob, Finds, Look, Thing};
 pub use steps::films::{self, RenderFilm};
-pub use steps::image_studio::{self, ImageJob, ImageTool, SketchFollow, Studio, Transparency};
+pub use steps::image_studio::{self, ImageJob, ImageTool, SketchFollow, Studio, StyleFollow, Transparency};
 pub use steps::music::{self, FinishMusic, MusicJob};
 pub use steps::records::{self, FileKind, Level, SaveRecord};
 pub use steps::seen::Made;
 pub use steps::separate::{self, AUDIO_EXTS, SEPARATING, SeparateJob, SeparatedOutput, SeparatedStem};
+pub use steps::styles::{
+    self as styles, ADDING_STYLE_REF, CREATING_STYLE, DEFAULT_REF_SIZE, IMPORTING_STYLE, StyleAddRefJob, StyleCreateJob, StyleImportJob,
+};
 pub use steps::timing::Subject;
 pub use steps::video::{self, Line as VideoLine, RefKind, VideoJob, VideoTool};
 pub use steps::video_edit;
@@ -83,6 +86,8 @@ pub enum EventKind {
     MoveMade(String),
     /// A new or updated voice profile was saved in the Library (its id).
     VoiceMade(String),
+    /// A new or updated art style was saved in the Library (its id).
+    StyleMade(String),
     /// A live preview of the picture being drawn (PNG bytes; sd.cpp's rough latent projection) at this step.
     Preview {
         step: u32,
@@ -132,6 +137,13 @@ pub struct PictureTweaks {
     pub sampler: Option<String>,
     /// Words the picture should stay away from.
     pub negative: Option<String>,
+    /// Optional saved art style applied to 3D › Picture.
+    pub style_id: Option<String>,
+    pub style_name: String,
+    pub style_description: String,
+    pub style_negative: String,
+    pub style_refs: Vec<PathBuf>,
+    pub style_follow: StyleFollow,
 }
 
 /// Per-run overrides of the saved settings.
@@ -360,6 +372,16 @@ enum GpuTask {
         asset: AssetId,
         job: Box<ImageJob>,
     },
+    StyleCreate {
+        id: TaskId,
+        job: Box<StyleCreateJob>,
+        hide: bool,
+    },
+    StyleAddRef {
+        id: TaskId,
+        job: Box<StyleAddRefJob>,
+        hide: bool,
+    },
     Matte {
         id: TaskId,
         asset: AssetId,
@@ -531,6 +553,8 @@ impl Runner {
                     || !matches!(
                         task,
                         GpuTask::Image { .. }
+                            | GpuTask::StyleCreate { .. }
+                            | GpuTask::StyleAddRef { .. }
                             | GpuTask::Matte { .. }
                             | GpuTask::Words { .. }
                             | GpuTask::Find { .. }
@@ -548,6 +572,8 @@ impl Runner {
                     GpuTask::Skin { id, asset, job } => run_skin(&s, id, &asset, &job).await,
                     GpuTask::Move { id, asset, job } => run_move(&s, id, asset.as_deref(), &job).await,
                     GpuTask::Image { id, asset, job } => run_image(&s, &mut studio, id, &asset, &job).await,
+                    GpuTask::StyleCreate { id, job, hide } => run_style_create(&s, &mut studio, id, &job, hide).await,
+                    GpuTask::StyleAddRef { id, job, hide } => run_style_add_ref(&s, &mut studio, id, &job, hide).await,
                     GpuTask::Matte { id, asset, src, out } => run_matte(&s, id, &asset, &src, &out).await,
                     GpuTask::Words { id, job } => run_words(&s, id, &job).await,
                     GpuTask::Find { id, job } => run_find(&s, id, &job).await,
@@ -635,6 +661,14 @@ impl Runner {
 
     pub fn estimate_voice_design(&self, job: &VoiceDesignJob) -> Estimate {
         self.estimate(|s, r| steps::timing::voice_design(s, r, job))
+    }
+
+    pub fn estimate_style_create(&self, job: &StyleCreateJob) -> Estimate {
+        self.estimate(|s, r| steps::timing::style_create(s, r, job))
+    }
+
+    pub fn estimate_style_add_ref(&self, job: &StyleAddRefJob) -> Estimate {
+        self.estimate(|s, r| steps::timing::style_add_ref(s, r, job))
     }
 
     pub fn estimate_voice_convert(&self, job: &VoiceConvertJob) -> Estimate {
@@ -1311,6 +1345,91 @@ impl Runner {
         artlab_core::voices::delete(&self.library(), id)
     }
 
+    /// Generate a new reusable art style with 1–4 reference images on the GPU queue (docs/image-studio.md#art-styles).
+    /// Emits `StyleMade(style_id)` when saved.
+    pub fn create_style(&self, job: StyleCreateJob) -> Result<TaskId> {
+        if job.description.trim().is_empty() {
+            bail!("Describe the art style first.");
+        }
+        let id = self.new_id();
+        self.shared.begin(id, format!("{job:?}"));
+        self.shared.emit(id, CREATING_STYLE, None, None, EventKind::Queued);
+        let hide = self.shared.hide_new.load(Ordering::Relaxed);
+        self.enqueue_gpu(id, CREATING_STYLE, None, None, GpuTask::StyleCreate { id, job: Box::new(job), hide })?;
+        Ok(id)
+    }
+
+    /// Generate one additional (or replacement) reference image for an existing saved art style on the GPU queue.
+    /// Emits `StyleMade(style_id)` when saved.
+    pub fn add_style_ref(&self, job: StyleAddRefJob) -> Result<TaskId> {
+        if job.style_id.trim().is_empty() {
+            bail!("Pick an art style first.");
+        }
+        let id = self.new_id();
+        self.shared.begin(id, format!("{job:?}"));
+        self.shared.emit(id, ADDING_STYLE_REF, None, None, EventKind::Queued);
+        let hide = self.shared.hide_new.load(Ordering::Relaxed);
+        self.enqueue_gpu(id, ADDING_STYLE_REF, None, None, GpuTask::StyleAddRef { id, job: Box::new(job), hide })?;
+        Ok(id)
+    }
+
+    /// Import one or more existing picture files as a new art style (or append to an existing style) beside the GPU queue.
+    /// Emits `StyleMade(style_id)` when saved.
+    pub fn import_style(&self, job: StyleImportJob) -> Result<TaskId> {
+        if job.sources.is_empty() {
+            bail!("Pick at least one reference picture to import.");
+        }
+        for (src, _, _) in &job.sources {
+            if !src.is_file() {
+                bail!("Reference picture not found: {}", src.display());
+            }
+        }
+        let id = self.new_id();
+        let hide = self.shared.hide_new.load(Ordering::Relaxed);
+        self.shared.begin(id, format!("{job:?}"));
+        let cancel = self.shared.token(id);
+        let s = self.shared.clone();
+        s.emit(id, IMPORTING_STYLE, None, None, EventKind::Started);
+        self.rt.spawn(async move {
+            let lib = s.library_for(id).hiding(hide);
+            match steps::styles::run_import(&lib, &job, &cancel).await {
+                Ok(style) => {
+                    s.emit(id, IMPORTING_STYLE, None, None, EventKind::StyleMade(style.id));
+                    s.emit(id, IMPORTING_STYLE, None, None, EventKind::Finished);
+                }
+                Err(e) if e.downcast_ref::<Cancelled>().is_some() => s.emit(id, IMPORTING_STYLE, None, None, EventKind::Cancelled),
+                Err(e) => s.emit(id, IMPORTING_STYLE, None, None, EventKind::Failed(format!("{e:#}"))),
+            }
+            s.forget(id);
+        });
+        Ok(id)
+    }
+
+    /// Every saved reusable art style in the library, with existing absolute reference image paths.
+    pub fn list_styles(&self, include_hidden: bool) -> Vec<(artlab_core::ArtStyle, Vec<PathBuf>)> {
+        artlab_core::styles::list(&self.library(), include_hidden)
+    }
+
+    pub fn duplicate_style(&self, id: &str, name: Option<&str>, include_hidden: bool) -> Result<artlab_core::ArtStyle> {
+        artlab_core::styles::duplicate(&self.library(), id, name, include_hidden)
+    }
+
+    pub fn rename_style(&self, id: &str, name: &str) -> Result<artlab_core::ArtStyle> {
+        artlab_core::styles::rename(&self.library(), id, name)
+    }
+
+    pub fn update_style_details(&self, id: &str, description: String, negative: String, notes: String) -> Result<artlab_core::ArtStyle> {
+        artlab_core::styles::update_details(&self.library(), id, description, negative, notes)
+    }
+
+    pub fn remove_style_ref(&self, id: &str, index: usize) -> Result<artlab_core::ArtStyle> {
+        artlab_core::styles::remove_ref(&self.library(), id, index)
+    }
+
+    pub fn delete_style(&self, id: &str) -> Result<()> {
+        artlab_core::styles::delete(&self.library(), id)
+    }
+
     /// Bring in an audio file of the person's own as a new music asset, converted to WAV beside the GPU queue.
     pub fn import_music(&self, src: &Path) -> Result<(Asset, TaskId)> {
         steps::separate::importable(src)?;
@@ -1787,6 +1906,54 @@ async fn run_voice_design(s: &Shared, id: TaskId, job: &VoiceDesignJob, hide: bo
         }
         Err(e) if e.downcast_ref::<Cancelled>().is_some() => s.emit(id, DESIGNING_VOICE, None, None, EventKind::Cancelled),
         Err(e) => s.emit(id, DESIGNING_VOICE, None, None, EventKind::Failed(format!("{e:#}"))),
+    }
+    s.forget(id);
+}
+
+async fn run_style_create(s: &Shared, studio: &mut Studio, id: TaskId, job: &StyleCreateJob, hide: bool) {
+    let cancel = s.token(id);
+    let lib = s.library_for(id).hiding(hide);
+    s.emit(id, CREATING_STYLE, None, None, EventKind::Started);
+    let settings = s.settings();
+    let r = artlab_engines::catalog::Resolved::new(&settings);
+    let work = steps::timing::style_create(&settings, &r, job);
+    let mut on = |p: Progress| s.emit(id, CREATING_STYLE, None, None, EventKind::Progress(p));
+    let mut preview = |step: u32, png: Vec<u8>| {
+        s.emit(id, CREATING_STYLE, None, None, EventKind::Preview { step, png: Arc::new(png) });
+    };
+    let started = std::time::Instant::now();
+    match steps::styles::run_create(studio, &r, &settings, &lib, job, &mut on, &mut preview, &cancel).await {
+        Ok(style) => {
+            s.took(work, started.elapsed().as_secs_f64());
+            s.emit(id, CREATING_STYLE, None, None, EventKind::StyleMade(style.id));
+            s.emit(id, CREATING_STYLE, None, None, EventKind::Finished);
+        }
+        Err(e) if e.downcast_ref::<Cancelled>().is_some() => s.emit(id, CREATING_STYLE, None, None, EventKind::Cancelled),
+        Err(e) => s.emit(id, CREATING_STYLE, None, None, EventKind::Failed(format!("{e:#}"))),
+    }
+    s.forget(id);
+}
+
+async fn run_style_add_ref(s: &Shared, studio: &mut Studio, id: TaskId, job: &StyleAddRefJob, hide: bool) {
+    let cancel = s.token(id);
+    let lib = s.library_for(id).hiding(hide);
+    s.emit(id, ADDING_STYLE_REF, None, None, EventKind::Started);
+    let settings = s.settings();
+    let r = artlab_engines::catalog::Resolved::new(&settings);
+    let work = steps::timing::style_add_ref(&settings, &r, job);
+    let mut on = |p: Progress| s.emit(id, ADDING_STYLE_REF, None, None, EventKind::Progress(p));
+    let mut preview = |step: u32, png: Vec<u8>| {
+        s.emit(id, ADDING_STYLE_REF, None, None, EventKind::Preview { step, png: Arc::new(png) });
+    };
+    let started = std::time::Instant::now();
+    match steps::styles::run_add_ref(studio, &r, &settings, &lib, job, &mut on, &mut preview, &cancel).await {
+        Ok(style) => {
+            s.took(work, started.elapsed().as_secs_f64());
+            s.emit(id, ADDING_STYLE_REF, None, None, EventKind::StyleMade(style.id));
+            s.emit(id, ADDING_STYLE_REF, None, None, EventKind::Finished);
+        }
+        Err(e) if e.downcast_ref::<Cancelled>().is_some() => s.emit(id, ADDING_STYLE_REF, None, None, EventKind::Cancelled),
+        Err(e) => s.emit(id, ADDING_STYLE_REF, None, None, EventKind::Failed(format!("{e:#}"))),
     }
     s.forget(id);
 }

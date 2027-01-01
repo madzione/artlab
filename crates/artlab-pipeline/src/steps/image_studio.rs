@@ -97,6 +97,45 @@ impl ImageTool {
     }
 }
 
+/// How closely Image › Generate follows an Art Style's reference images (docs/image-studio.md#art-styles).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StyleFollow {
+    /// Echo the style's mood, palette and medium loosely while letting the description lead.
+    Subtle,
+    /// Match the style's medium, brushwork, palette, lighting and texture on an original composition.
+    #[default]
+    Balanced,
+    /// Follow the reference images' visual style, texture and rendering tightly.
+    Strong,
+}
+
+impl StyleFollow {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Subtle => "subtle",
+            Self::Balanced => "balanced",
+            Self::Strong => "strong",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Option<Self> {
+        match s {
+            "subtle" => Some(Self::Subtle),
+            "balanced" => Some(Self::Balanced),
+            "strong" => Some(Self::Strong),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Subtle => "Subtle",
+            Self::Balanced => "Balanced",
+            Self::Strong => "Strong",
+        }
+    }
+}
+
 /// How closely Image › Generate follows a sketch (docs/image-studio.md).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SketchFollow {
@@ -174,6 +213,18 @@ pub struct ImageJob {
     pub sketch: Option<PathBuf>,
     /// Generate: how closely to follow [`Self::sketch`].
     pub sketch_follow: SketchFollow,
+    /// Generate: optional saved art style id (recorded in provenance so New version / More like this restore it).
+    pub style_id: Option<String>,
+    /// Generate: human-readable art style name (recorded in provenance).
+    pub style_name: String,
+    /// Generate: visual style description traits paired with [`Self::style_refs`].
+    pub style_description: String,
+    /// Generate: style-specific words to leave out when negative prompting is active.
+    pub style_negative: String,
+    /// Generate: reference images from the chosen art style (up to 4).
+    pub style_refs: Vec<PathBuf>,
+    /// Generate: how strongly to apply the chosen art style.
+    pub style_follow: StyleFollow,
     /// Edit, Inpaint, Extend: the picture worked on.
     pub source: Option<PathBuf>,
     /// Edit: marks (RGBA, transparent where nothing is drawn), drawn into the picture the model reads.
@@ -214,7 +265,13 @@ pub struct ImageJob {
 impl ImageJob {
     /// What the person typed (the prompt unless `typed` says otherwise).
     pub fn typed_words(&self) -> &str {
-        if self.typed.trim().is_empty() { self.prompt.trim() } else { self.typed.trim() }
+        if !self.typed.trim().is_empty() {
+            self.typed.trim()
+        } else if !self.prompt.trim().is_empty() {
+            self.prompt.trim()
+        } else {
+            self.style_name.trim()
+        }
     }
 }
 
@@ -233,6 +290,12 @@ impl Default for ImageJob {
             transparent: Transparency::None,
             sketch: None,
             sketch_follow: SketchFollow::Balanced,
+            style_id: None,
+            style_name: String::new(),
+            style_description: String::new(),
+            style_negative: String::new(),
+            style_refs: Vec::new(),
+            style_follow: StyleFollow::Balanced,
             source: None,
             marks: None,
             mark_names: Vec::new(),
@@ -278,6 +341,189 @@ pub const EXTEND_REF_PIXELS: u64 = 512 * 512;
 /// so Balanced and Loose follow composition rather than tracing individual strokes.
 pub const SKETCH_BALANCED_REF_PIXELS: u32 = 512 * 512;
 pub const SKETCH_LOOSE_REF_PIXELS: u32 = 256 * 256;
+/// Art style reference per-image pixel caps by follow strength: kept compact so Qwen-Image 2.1 reads
+/// medium, palette, brushwork and texture without locking onto the reference image's spatial layout.
+pub const STYLE_STRONG_REF_PIXELS: u64 = 384 * 384;
+pub const STYLE_BALANCED_REF_PIXELS: u64 = 256 * 256;
+pub const STYLE_SUBTLE_REF_PIXELS: u64 = 192 * 192;
+
+/// Combine user leave-out words with style leave-out words without duplicating empty or identical text.
+pub fn merge_negative(user: &str, style: &str) -> String {
+    let u = user.trim();
+    let s = style.trim();
+    match (u.is_empty(), s.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => u.to_string(),
+        (true, false) => s.to_string(),
+        (false, false) => {
+            if u.eq_ignore_ascii_case(s) {
+                u.to_string()
+            } else {
+                format!("{u}, {s}")
+            }
+        }
+    }
+}
+
+/// Wording that guides Qwen-Image 2.1 to render `subject` in the art style of reference image(s).
+/// Front-loads the medium and reference-style directive BEFORE `subject` so long (400+ word) prompts cannot
+/// drown out the chosen art style, then reinforces the style and fresh-composition rule at the tail.
+pub fn style_prompt(subject: &str, style_desc: &str, ref_count: usize, follow: StyleFollow) -> String {
+    let p = subject.trim().trim_end_matches('.');
+    let desc = style_desc.trim().trim_end_matches('.');
+    if ref_count == 0 {
+        return if desc.is_empty() { p.to_string() } else { format!("In the art style of {desc}: {p}.") };
+    }
+    let (refs_noun, poss) = if ref_count == 1 { ("the reference image", "its") } else { ("the reference images", "their shared") };
+    let style_lead = if desc.is_empty() { String::new() } else { format!(" ({desc})") };
+    match follow {
+        StyleFollow::Strong => format!(
+            "Rendered strictly in the exact artistic style of {refs_noun}{style_lead}. Create a completely new scene and original composition depicting: {p}. Use {refs_noun} strictly as an artistic style reference: closely match {poss} rendering medium, brushwork, linework, colour palette, lighting and surface texture throughout every part of the image, overriding any conflicting medium wording, while completely discarding all subjects, buildings, backgrounds, borders and layout from {refs_noun}."
+        ),
+        StyleFollow::Balanced => format!(
+            "Rendered in the artistic style of {refs_noun}{style_lead}. Create a completely new scene and original composition depicting: {p}. Match the artistic style of {refs_noun} (rendering medium, brushwork, linework, colour treatment, lighting and texture), while inventing an entirely fresh layout and background without copying any objects, buildings, frames or scenery from {refs_noun}."
+        ),
+        StyleFollow::Subtle => format!(
+            "Inspired by the artistic style of {refs_noun}{style_lead}. Create a completely new scene and original composition depicting: {p}. Draw loosely inspired by the artistic mood, colour palette and medium of {refs_noun}, letting the new scene and subject completely replace everything shown in {refs_noun}."
+        ),
+    }
+}
+
+/// Wording for Image › Edit when an art style is selected: explicitly anchors `picture 1` (or "this image"
+/// when only the source image is sent) as the image to preserve and edit, while applying the style cleanly
+/// without replacing the source picture.
+pub fn edit_style_prompt(edit: &str, first_pic: usize, style_ref_count: usize, style_desc: &str, follow: StyleFollow) -> String {
+    let edit = edit.trim().trim_end_matches('.');
+    let desc = style_desc.trim().trim_end_matches('.');
+    let desc_part = if desc.is_empty() { String::new() } else { format!(" ({desc})") };
+    if style_ref_count == 0 {
+        if desc.is_empty() {
+            return edit.to_string();
+        }
+        let target = if first_pic > 2 { "picture 1" } else { "this image" };
+        return if edit.is_empty() {
+            match follow {
+                StyleFollow::Strong => format!(
+                    "Completely transform the visual rendering style of {target} into {desc}. Preserve the exact subject, pose, framing, composition, objects and background layout of {target}, while fully converting every surface, outline, colour and lighting detail into {desc}."
+                ),
+                StyleFollow::Balanced => format!(
+                    "Restyle {target} into {desc}. Preserve the exact subject, pose, framing, composition, objects and background of {target}, changing only the visual rendering style."
+                ),
+                StyleFollow::Subtle => format!(
+                    "Gently restyle {target} with subtle cues of {desc}. Preserve the exact subject, pose, framing, composition, objects and background of {target}, keeping the original look recognizable while shifting its mood, colour treatment and surface finish."
+                ),
+            }
+        } else {
+            match follow {
+                StyleFollow::Strong => format!(
+                    "Edit {target}: {edit}. Keep the main subject, pose, framing and composition of {target} intact except for that edit, and completely transform the entire edited image's rendering style into {desc}."
+                ),
+                StyleFollow::Balanced => format!(
+                    "Edit {target}: {edit}. Keep the main subject, pose, framing and composition of {target} intact except for that edit, and render the entire edited image in the style of {desc}."
+                ),
+                StyleFollow::Subtle => format!(
+                    "Edit {target}: {edit}. Keep the main subject, pose, framing and composition of {target} intact except for that edit, gently shifting its artistic mood and colour treatment toward {desc}."
+                ),
+            }
+        };
+    }
+    let pics = if style_ref_count == 1 {
+        format!("picture {first_pic}")
+    } else {
+        format!("pictures {first_pic} to {}", first_pic + style_ref_count - 1)
+    };
+    let poss = if style_ref_count == 1 { "its" } else { "their shared" };
+    if edit.is_empty() {
+        match follow {
+            StyleFollow::Strong => format!(
+                "Restyle picture 1 strictly into the exact artistic style of {pics}{desc_part}. Keep the exact subject, pose, framing, composition, objects and background of picture 1 unchanged, transforming ONLY its visual rendering style to closely match {poss} medium, brushwork, linework, colour palette, lighting and surface texture. Do NOT replace picture 1 with {pics} and do NOT copy any subjects, objects, scenes or layout from {pics}."
+            ),
+            StyleFollow::Balanced => format!(
+                "Restyle picture 1 into the artistic style of {pics}{desc_part}. Preserve the subject, pose, framing, composition, objects and background of picture 1, changing ONLY its visual rendering style to match {poss} medium, brushwork, linework, colour palette, lighting and surface texture. Do NOT replace picture 1 with {pics} and do NOT copy any subjects, objects, scenes or layout from {pics}."
+            ),
+            StyleFollow::Subtle => format!(
+                "Gently restyle picture 1 inspired by the artistic mood, colour palette and medium of {pics}{desc_part}. Preserve the exact subject, pose, framing, composition and background of picture 1, and do NOT copy any objects or scenery from {pics}."
+            ),
+        }
+    } else {
+        match follow {
+            StyleFollow::Strong => format!(
+                "Edit picture 1: {edit}. Keep the main subject, pose, framing and composition of picture 1 intact except for that edit, and render the entire edited picture 1 strictly in the exact artistic style of {pics}{desc_part} (closely matching {poss} medium, brushwork, linework, colour palette, lighting and surface texture). Do NOT replace picture 1 with {pics} and do NOT copy any subjects, objects, scenes or layout from {pics}."
+            ),
+            StyleFollow::Balanced => format!(
+                "Edit picture 1: {edit}. Keep the main subject, pose, framing and composition of picture 1 intact except for that edit, and render the entire edited picture 1 in the artistic style of {pics}{desc_part} (matching {poss} medium, brushwork, linework, colour palette, lighting and surface texture). Do NOT replace picture 1 with {pics} and do NOT copy any subjects, objects, scenes or layout from {pics}."
+            ),
+            StyleFollow::Subtle => format!(
+                "Edit picture 1: {edit}. Keep the main subject, pose, framing and composition of picture 1 intact except for that edit, rendered loosely inspired by the artistic mood, colour palette and medium of {pics}{desc_part}. Do NOT copy any objects or scenery from {pics}."
+            ),
+        }
+    }
+}
+
+/// Suffix added to a Compose prompt when an art style's reference images sit at 1-based slots
+/// `first_pic..first_pic + style_ref_count`.
+pub fn restyle_clause(first_pic: usize, style_ref_count: usize, style_desc: &str, follow: StyleFollow, verb: &str) -> String {
+    let desc = style_desc.trim().trim_end_matches('.');
+    if style_ref_count == 0 {
+        return if desc.is_empty() { String::new() } else { format!(" {verb} in the art style of {desc}.") };
+    }
+    let pics = if style_ref_count == 1 {
+        format!("picture {first_pic}")
+    } else {
+        format!("pictures {first_pic} to {}", first_pic + style_ref_count - 1)
+    };
+    let poss = if style_ref_count == 1 { "its" } else { "their shared" };
+    let core = match follow {
+        StyleFollow::Strong => format!(
+            "{verb} in the exact art style of {pics} (closely matching {poss} rendering medium, brushwork, linework, colour palette, lighting and texture, without copying any objects or scenery from {pics})"
+        ),
+        StyleFollow::Balanced => format!(
+            "{verb} in the art style of {pics} (matching {poss} rendering medium, brushwork, linework, colour palette, lighting and texture, without copying any objects or scenery from {pics})"
+        ),
+        StyleFollow::Subtle => format!("{verb} loosely inspired by the artistic mood, colour palette and medium of {pics}"),
+    };
+    if desc.is_empty() { format!(" {core}.") } else { format!(" {core}. Style traits: {desc}.") }
+}
+
+/// Wording when Image › Generate has both a sketch (picture 1) and art style reference image(s) (pictures 2..=N).
+pub fn sketch_and_style_prompt(
+    subject: &str,
+    sketch_follow: SketchFollow,
+    style_desc: &str,
+    style_ref_count: usize,
+    style_follow: StyleFollow,
+) -> String {
+    let p = subject.trim().trim_end_matches('.');
+    let desc = style_desc.trim().trim_end_matches('.');
+    let sketch_part = match sketch_follow {
+        SketchFollow::Close => format!(
+            "Turn the sketch in picture 1 into a finished picture: {p}. Follow picture 1's lines, shapes, proportions and placement closely"
+        ),
+        SketchFollow::Balanced => format!(
+            "Turn the sketch in picture 1 into a finished picture: {p}. Keep picture 1's overall composition and main elements, refining proportions, perspective and details naturally"
+        ),
+        SketchFollow::Loose => format!(
+            "Create a finished picture inspired loosely by the rough composition of the sketch in picture 1: {p}. Use picture 1 only as a loose starting idea for where major elements sit, freely reimagining shapes and details"
+        ),
+    };
+    let style_part = if style_ref_count == 0 {
+        if desc.is_empty() { String::new() } else { format!(", in the art style of {desc}") }
+    } else {
+        let style_pics = if style_ref_count == 1 { "picture 2".to_string() } else { format!("pictures 2 to {}", style_ref_count + 1) };
+        let poss = if style_ref_count == 1 { "its" } else { "their shared" };
+        let cue = match style_follow {
+            StyleFollow::Strong => format!(
+                ", rendered in the exact art style of {style_pics} (closely matching {poss} medium, brushwork, colour palette, linework, lighting and texture, without copying {poss} subject)"
+            ),
+            StyleFollow::Balanced => format!(
+                ", rendered in the art style of {style_pics} (matching {poss} medium, brushwork, colour palette, lighting and texture, without copying {poss} subject)"
+            ),
+            StyleFollow::Subtle => format!(", loosely inspired by the colour palette and artistic medium of {style_pics}"),
+        };
+        if desc.is_empty() { cue } else { format!("{cue}. Style traits: {desc}") }
+    };
+    format!("{sketch_part}{style_part}.")
+}
 
 /// Qwen's own wording for a transparent picture (the model card, sd.cpp's Qwen-Image 2.1 guide).
 pub fn rgba_prompt(prompt: &str) -> String {
@@ -333,7 +579,13 @@ impl Studio {
         }
     }
 
-    async fn server(&mut self, config: ServerConfig, log: &Path, on: On<'_>, cancel: &CancellationToken) -> Result<&mut SdServer> {
+    pub(crate) async fn server(
+        &mut self,
+        config: ServerConfig,
+        log: &Path,
+        on: On<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<&mut SdServer> {
         let same = self.server.as_mut().is_some_and(|s| {
             s.alive()
                 && self.log == log
@@ -397,22 +649,42 @@ struct Prepared {
 }
 
 fn prepare(job: &ImageJob, work: &Path, seed: u64, recipe: &Recipe) -> Result<Prepared> {
-    ensure!(!job.prompt.trim().is_empty(), "Say what to draw first.");
+    let has_edit_style = job.tool == ImageTool::Edit && (!job.style_refs.is_empty() || !job.style_description.trim().is_empty());
+    ensure!(!job.prompt.trim().is_empty() || has_edit_style, "Say what to draw first.");
     let base_prompt = match (job.transparent, job.tool) {
         (Transparency::CutOut, ImageTool::Generate | ImageTool::Compose) => {
             format!("{}, {PLAIN_BACKGROUND}", job.prompt.trim().trim_end_matches('.'))
         }
         _ => job.prompt.trim().to_string(),
     };
-    let sketched =
-        if job.tool == ImageTool::Generate && job.sketch.is_some() { sketch_prompt(&base_prompt, job.sketch_follow) } else { base_prompt };
+    let has_style = job.tool == ImageTool::Generate && (!job.style_refs.is_empty() || !job.style_description.trim().is_empty());
+    let styled_or_sketched = if job.tool == ImageTool::Generate {
+        match (job.sketch.is_some(), has_style) {
+            (true, true) => {
+                sketch_and_style_prompt(&base_prompt, job.sketch_follow, &job.style_description, job.style_refs.len(), job.style_follow)
+            }
+            (true, false) => sketch_prompt(&base_prompt, job.sketch_follow),
+            (false, true) => style_prompt(&base_prompt, &job.style_description, job.style_refs.len(), job.style_follow),
+            (false, false) => base_prompt,
+        }
+    } else {
+        base_prompt
+    };
     let prompt = match job.transparent {
-        Transparency::Qwen => rgba_prompt(&sketched),
-        _ => sketched,
+        Transparency::Qwen => rgba_prompt(&styled_or_sketched),
+        _ => styled_or_sketched,
+    };
+    let has_negative_pass = !job.turbo && job.cfg_scale > 1.0;
+    let negative_prompt = if has_negative_pass && matches!(job.tool, ImageTool::Generate | ImageTool::Edit | ImageTool::Compose) {
+        merge_negative(&job.negative, &job.style_negative)
+    } else if has_negative_pass {
+        job.negative.trim().to_string()
+    } else {
+        String::new()
     };
     let mut req = ImageRequest {
         prompt,
-        negative_prompt: job.negative.trim().to_string(),
+        negative_prompt,
         steps: job.steps.clamp(1, 60),
         cfg_scale: job.cfg_scale.clamp(0.0, 20.0),
         sampler: "euler".into(),
@@ -457,6 +729,7 @@ fn prepare(job: &ImageJob, work: &Path, seed: u64, recipe: &Recipe) -> Result<Pr
     };
     match job.tool {
         ImageTool::Generate => {
+            let mut refs = Vec::new();
             if let Some(sketch) = &job.sketch {
                 let img = open_rgba(sketch)?;
                 let (w, h) = if job.width == 0 || job.height == 0 {
@@ -476,18 +749,7 @@ fn prepare(job: &ImageJob, work: &Path, seed: u64, recipe: &Recipe) -> Result<Pr
                 };
                 let sketch_ref = work.join("image-sketch.png");
                 conditioned.save(&sketch_ref)?;
-                req.references = vec![sketch_ref];
-                req.ref_image_pixels = match job.sketch_follow {
-                    SketchFollow::Close => {
-                        if (req.width as u64) * (req.height as u64) > WORK_PIXELS {
-                            WORK_PIXELS as u32
-                        } else {
-                            0
-                        }
-                    }
-                    SketchFollow::Balanced => SKETCH_BALANCED_REF_PIXELS,
-                    SketchFollow::Loose => SKETCH_LOOSE_REF_PIXELS,
-                };
+                refs.push(sketch_ref);
                 p.inputs.push(sketch.clone());
                 p.beside.push(("sketch.png", sketch.clone()));
                 let doc = sketch.with_extension("json");
@@ -497,6 +759,44 @@ fn prepare(job: &ImageJob, work: &Path, seed: u64, recipe: &Recipe) -> Result<Pr
             } else {
                 let (w, h) = if job.width == 0 || job.height == 0 { (1024, 1024) } else { (job.width, job.height) };
                 (req.width, req.height) = fit_pixels(w, h);
+            }
+            if !job.style_refs.is_empty() {
+                let upright = artlab_geo::picture::upright_all(&job.style_refs, work, "image-style-ref")?;
+                refs.extend(upright);
+                p.inputs.extend(job.style_refs.iter().cloned());
+            }
+            ensure!(refs.len() <= sd_server::MAX_REFERENCES, "Qwen-Image 2.1 reads at most ten pictures at once.");
+            if !refs.is_empty() {
+                req.ref_image_pixels = match (job.sketch.is_some(), job.style_refs.is_empty()) {
+                    (true, true) => match job.sketch_follow {
+                        SketchFollow::Close => {
+                            if (req.width as u64) * (req.height as u64) > WORK_PIXELS {
+                                WORK_PIXELS as u32
+                            } else {
+                                0
+                            }
+                        }
+                        SketchFollow::Balanced => SKETCH_BALANCED_REF_PIXELS,
+                        SketchFollow::Loose => SKETCH_LOOSE_REF_PIXELS,
+                    },
+                    (false, false) => {
+                        let cap = match job.style_follow {
+                            StyleFollow::Strong => STYLE_STRONG_REF_PIXELS,
+                            StyleFollow::Balanced => STYLE_BALANCED_REF_PIXELS,
+                            StyleFollow::Subtle => STYLE_SUBTLE_REF_PIXELS,
+                        };
+                        (COMPOSE_REF_PIXELS / refs.len() as u64).min(cap) as u32
+                    }
+                    (true, false) => {
+                        let sketch_cap = match job.sketch_follow {
+                            SketchFollow::Loose => SKETCH_LOOSE_REF_PIXELS as u64,
+                            _ => SKETCH_BALANCED_REF_PIXELS as u64,
+                        };
+                        (COMPOSE_REF_PIXELS / refs.len() as u64).min(sketch_cap) as u32
+                    }
+                    (false, true) => 0,
+                };
+                req.references = refs;
             }
             req.batch = job.batch.clamp(1, 8);
         }
@@ -533,10 +833,32 @@ fn prepare(job: &ImageJob, work: &Path, seed: u64, recipe: &Recipe) -> Result<Pr
             reference.save(&marked)?;
             // The server reads the pictures itself (stb_image) and would take a sideways phone photo as it is stored.
             let borrowed = artlab_geo::picture::upright_all(&job.references, work, "image-borrowed")?;
-            req.references = std::iter::once(marked).chain(borrowed).collect();
-            ensure!(req.references.len() <= sd_server::MAX_REFERENCES, "Qwen-Image 2.1 reads at most ten pictures at once.");
+            let mut all_refs: Vec<PathBuf> = std::iter::once(marked).chain(borrowed).collect();
+            let style_first = all_refs.len() + 1;
+            // In Edit, sending a second 512² style reference image beside the source picture makes Qwen-Image 2.1
+            // composite objects from the style image into the edited scene (or replace picture 1). When the style
+            // has a visual description, keep picture 1 at full native resolution and guide restyling via text;
+            // only fall back to sending style_refs when a custom imported style has no description at all.
+            let send_style_refs = job.style_description.trim().is_empty() && !job.style_refs.is_empty();
+            if send_style_refs {
+                let style_upright = artlab_geo::picture::upright_all(&job.style_refs, work, "image-style-ref")?;
+                all_refs.extend(style_upright);
+            }
+            if send_style_refs || !job.style_description.trim().is_empty() {
+                let sent_refs = if send_style_refs { job.style_refs.len() } else { 0 };
+                req.prompt = edit_style_prompt(&req.prompt, style_first, sent_refs, &job.style_description, job.style_follow);
+            }
+            ensure!(all_refs.len() <= sd_server::MAX_REFERENCES, "Qwen-Image 2.1 reads at most ten pictures at once.");
+            if send_style_refs {
+                let per = (COMPOSE_REF_PIXELS / all_refs.len() as u64).min(512 * 512);
+                req.ref_image_pixels = per as u32;
+            }
+            req.references = all_refs;
             p.inputs.push(src);
             p.inputs.extend(job.references.iter().cloned());
+            if send_style_refs {
+                p.inputs.extend(job.style_refs.iter().cloned());
+            }
             p.original = Some(img);
         }
         ImageTool::Inpaint => {
@@ -573,7 +895,6 @@ fn prepare(job: &ImageJob, work: &Path, seed: u64, recipe: &Recipe) -> Result<Pr
         }
         ImageTool::Compose => {
             ensure!(!job.references.is_empty(), "Add the pictures to compose first.");
-            ensure!(job.references.len() <= sd_server::MAX_REFERENCES, "Qwen-Image 2.1 reads at most ten pictures at once.");
             let first = open_rgba(&job.references[0])?;
             let (w, h) = if job.width == 0 || job.height == 0 {
                 studio::working_size(first.width(), first.height(), WORK_PIXELS)
@@ -581,10 +902,31 @@ fn prepare(job: &ImageJob, work: &Path, seed: u64, recipe: &Recipe) -> Result<Pr
                 (job.width, job.height)
             };
             (req.width, req.height) = fit_pixels(w, h);
-            let per = (COMPOSE_REF_PIXELS / job.references.len() as u64).min(1024 * 1024);
+            let mut all_refs = artlab_geo::picture::upright_all(&job.references, work, "image-compose")?;
+            let style_first = all_refs.len() + 1;
+            // Same rule as Edit: when a style has a visual description, keep Compose's reference budget strictly
+            // for the user's composed pictures and apply the style via text so style-ref objects never get
+            // composited into the scene. Fall back to style_refs only for description-less imported styles.
+            let send_style_refs = job.style_description.trim().is_empty() && !job.style_refs.is_empty();
+            if send_style_refs {
+                let style_upright = artlab_geo::picture::upright_all(&job.style_refs, work, "image-style-ref")?;
+                all_refs.extend(style_upright);
+            }
+            ensure!(all_refs.len() <= sd_server::MAX_REFERENCES, "Qwen-Image 2.1 reads at most ten pictures at once.");
+            if send_style_refs || !job.style_description.trim().is_empty() {
+                let said = req.prompt.trim_end();
+                let stop = if said.ends_with(['.', '!', '?']) { "" } else { "." };
+                let sent_refs = if send_style_refs { job.style_refs.len() } else { 0 };
+                let clause = restyle_clause(style_first, sent_refs, &job.style_description, job.style_follow, "Render the composed scene");
+                req.prompt = format!("{said}{stop}{clause}");
+            }
+            let per = (COMPOSE_REF_PIXELS / all_refs.len() as u64).min(1024 * 1024);
             req.ref_image_pixels = per as u32;
-            req.references = artlab_geo::picture::upright_all(&job.references, work, "image-compose")?;
+            req.references = all_refs;
             p.inputs.extend(job.references.iter().cloned());
+            if send_style_refs {
+                p.inputs.extend(job.style_refs.iter().cloned());
+            }
         }
         ImageTool::Extend => {
             let (src, img) = source()?;
@@ -680,7 +1022,7 @@ fn finish(p: &Prepared, png: &[u8]) -> Result<RgbaImage> {
     })
 }
 
-fn models(q: &QwenImageFiles, with_vision: bool) -> Vec<ModelFile> {
+pub(crate) fn models(q: &QwenImageFiles, with_vision: bool) -> Vec<ModelFile> {
     ["diffusion model", "vae", "text encoder", "vision projector"]
         .iter()
         .zip(q.all())
@@ -804,7 +1146,8 @@ pub async fn run(
         }
         let mut settings = serde_json::json!({
             "tool": job.tool.key(),
-            "prompt": p.request.prompt, "typed": job.typed_words(), "negative_prompt": p.request.negative_prompt,
+            "prompt": p.request.prompt, "typed": job.typed_words(),
+            "negative_prompt": p.request.negative_prompt, "typed_negative": job.negative.trim(),
             "width": pic.width(), "height": pic.height(), "steps": p.request.steps, "cfg_scale": p.request.cfg_scale,
             "sampler": p.request.sampler, "seed": seed + i as u64, "batch_index": i,
             "strength": p.request.strength, "keep_outside": job.keep_outside,
@@ -825,6 +1168,20 @@ pub async fn run(
         }
         if job.tool == ImageTool::Generate && job.sketch.is_some() {
             settings["sketch_follow"] = job.sketch_follow.key().into();
+        }
+        if matches!(job.tool, ImageTool::Generate | ImageTool::Edit | ImageTool::Compose)
+            && (job.style_id.is_some() || !job.style_refs.is_empty() || !job.style_description.trim().is_empty())
+        {
+            if let Some(id) = &job.style_id {
+                settings["style_id"] = id.clone().into();
+            }
+            if !job.style_name.trim().is_empty() {
+                settings["style_name"] = job.style_name.clone().into();
+            }
+            if !job.style_refs.is_empty() {
+                settings["style_references"] = job.style_refs.iter().map(|q| q.display().to_string()).collect::<Vec<_>>().into();
+            }
+            settings["style_follow"] = job.style_follow.key().into();
         }
         let mut keys = vec!["qwen-image-2.1", "stable-diffusion.cpp"];
         if job.transparent == Transparency::CutOut {
@@ -1080,6 +1437,63 @@ mod tests {
         let sketch_loose = prepare(&ImageJob { sketch_follow: SketchFollow::Loose, ..sketch }, w, 5, &base()).unwrap();
         assert_eq!(sketch_loose.request.ref_image_pixels, SKETCH_LOOSE_REF_PIXELS);
         assert!(sketch_loose.request.prompt.contains("instead of tracing the sketch lines"));
+
+        // Art style generation: single and multiple refs, negative merge, and sketch + style combined.
+        let styled = ImageJob {
+            tool: ImageTool::Generate,
+            prompt: "a lighthouse in a storm".into(),
+            negative: "watermark".into(),
+            style_id: Some("style-1".into()),
+            style_name: "Ukiyo-e Woodblock".into(),
+            style_description: "traditional ukiyo-e woodblock print".into(),
+            style_negative: "photorealistic".into(),
+            style_refs: vec![src.clone(), src.clone()],
+            style_follow: StyleFollow::Strong,
+            ..Default::default()
+        };
+        let p = prepare(&styled, w, 5, &base()).unwrap();
+        assert_eq!(p.request.references.len(), 2);
+        assert_eq!(p.request.ref_image_pixels, STYLE_STRONG_REF_PIXELS as u32);
+        assert!(
+            p.request.prompt.starts_with(
+                "Rendered strictly in the exact artistic style of the reference images (traditional ukiyo-e woodblock print)."
+            )
+        );
+        assert!(p.request.prompt.contains("strictly as an artistic style reference"));
+        assert!(p.request.prompt.contains("a lighthouse in a storm"));
+        assert!(p.request.prompt.contains("traditional ukiyo-e woodblock print"));
+        assert_eq!(p.request.negative_prompt, "watermark, photorealistic");
+
+        // Fast/Turbo runs have no negative pass (CFG 1), so neither user nor style negatives are sent.
+        let fast_styled = ImageJob { turbo: true, negative: String::new(), ..styled.clone() };
+        let pf = prepare(&fast_styled, w, 5, &base()).unwrap();
+        assert!(pf.request.negative_prompt.is_empty());
+
+        // Edit with an art style keeps picture 1 at full resolution (no style_ref image appended when a
+        // visual description exists) and allows an empty edit prompt for pure restyling.
+        let edit_restyle = ImageJob {
+            tool: ImageTool::Edit,
+            prompt: String::new(),
+            source: Some(src.clone()),
+            style_id: Some("modern-anime".into()),
+            style_name: "Modern Anime".into(),
+            style_description: "crisp modern anime artwork".into(),
+            style_refs: vec![src.clone()],
+            style_follow: StyleFollow::Balanced,
+            ..Default::default()
+        };
+        let pe = prepare(&edit_restyle, w, 5, &base()).unwrap();
+        assert_eq!(pe.request.references.len(), 1, "only picture 1 is sent when style has a description");
+        assert_eq!(pe.request.ref_image_pixels, 0, "picture 1 stays at native resolution");
+        assert!(pe.request.prompt.contains("Restyle this image into crisp modern anime artwork"));
+        assert!(pe.request.prompt.contains("Preserve the exact subject"));
+
+        let sketch_and_style = ImageJob { sketch: Some(src.clone()), sketch_follow: SketchFollow::Close, ..styled };
+        let p = prepare(&sketch_and_style, w, 5, &base()).unwrap();
+        assert_eq!(p.request.references.len(), 3);
+        assert!(p.request.prompt.contains("picture 1"));
+        assert!(p.request.prompt.contains("pictures 2 to 3"));
+        assert_eq!(p.request.ref_image_pixels, (COMPOSE_REF_PIXELS / 3) as u32);
     }
 
     #[test]

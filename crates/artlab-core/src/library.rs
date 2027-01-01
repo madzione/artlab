@@ -362,6 +362,16 @@ impl Library {
         self.open_vault().map(|v| v.path().join(crate::voices::VOICES_DIR))
     }
 
+    /// Where saved art styles are written: in the encrypted folder while creating hidden work, else `<library>/styles`.
+    pub fn styles_root(&self) -> PathBuf {
+        self.shared().join(crate::styles::STYLES_DIR)
+    }
+
+    /// The encrypted vault's `styles/` folder when the vault is currently open.
+    pub fn vault_styles_root(&self) -> Option<PathBuf> {
+        self.open_vault().map(|v| v.path().join(crate::styles::STYLES_DIR))
+    }
+
     /// Move a library-owned path to the appropriate trash (vault trash when inside the vault, else desktop/fallback).
     pub fn discard_path(&self, path: &Path) -> Result<PathBuf> {
         self.discard(path)

@@ -47,7 +47,7 @@ pub fn panel(ui: &mut egui::Ui, studio: &mut Studio, viewer: &mut ViewerState, c
             );
             ui.add_space(6.0);
             match studio.image_tab {
-                ImageTab::Generate => generate_form(ui, studio),
+                ImageTab::Generate => generate_form(ui, studio, ctx),
                 ImageTab::Edit => edit_form(ui, studio, ctx),
                 ImageTab::Upscale => upscale_form(ui, studio, ctx),
                 ImageTab::Cutout => cutout_form(ui, studio, ctx),
@@ -84,7 +84,7 @@ fn long_side(studio: &Studio) -> u32 {
     p.width.max(p.height)
 }
 
-fn generate_form(ui: &mut egui::Ui, studio: &mut Studio) {
+fn generate_form(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Context) {
     let g = &mut studio.gen_form;
     egui::Frame::new().fill(*CARD).corner_radius(10).stroke(Stroke::new(1.0, *LINE)).inner_margin(egui::Margin::symmetric(10, 8)).show(
         ui,
@@ -172,6 +172,8 @@ fn generate_form(ui: &mut egui::Ui, studio: &mut Studio) {
             });
         });
     });
+    crate::image_studio::style_picker::section(ui, studio, ctx, crate::image_studio::style_picker::StyleTarget::ThreeDPicture);
+    ui.add_space(4.0);
     if theme::fold(ui, "gen-adv", "Advanced", true) {
         let tw = theme::tile_width(ui, 3);
         let g = &mut studio.gen_form;
@@ -215,6 +217,8 @@ fn plural(n: u32) -> &'static str {
 fn tweaks(studio: &Studio) -> PictureTweaks {
     let (w, h) = studio.gen_form.aspect.size(long_side(studio));
     let g = &studio.gen_form;
+    let (style_id, style_name, style_description, style_negative, style_refs) =
+        crate::image_studio::style_picker::resolve_fields(studio, g.style_id.as_deref());
     PictureTweaks {
         width: Some(w),
         height: Some(h),
@@ -222,6 +226,12 @@ fn tweaks(studio: &Studio) -> PictureTweaks {
         cfg_scale: Some(g.cfg),
         sampler: Some(g.sampler.clone()),
         negative: g.negative.clone().filter(|n| !n.trim().is_empty()),
+        style_id,
+        style_name,
+        style_description,
+        style_negative,
+        style_refs,
+        style_follow: g.style_follow,
     }
 }
 

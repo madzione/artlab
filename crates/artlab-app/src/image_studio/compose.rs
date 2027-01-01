@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use artlab_core::plan::Step;
 use artlab_core::provenance::Record;
 use artlab_core::{Asset, Want};
-use artlab_pipeline::{ImageJob, ImageTool, Transparency, image_studio};
+use artlab_pipeline::{ImageJob, ImageTool, StyleFollow, Transparency, image_studio};
 use bevy_egui::egui;
 use egui::{Align2, RichText, Sense, Stroke, vec2};
 
@@ -44,6 +44,9 @@ pub struct ComposeForm {
     pub guidance: f32,
     /// LoRA file (relative to the LoRA folder) → strength, for the ones switched on.
     pub loras: Vec<(String, f32)>,
+    /// Optional saved art style applied to the composed scene.
+    pub style_id: Option<String>,
+    pub style_follow: StyleFollow,
     /// The picture asset the last Compose made (One more try adds to it).
     pub into: Option<String>,
     /// The canvas's picture and version (`PicState::shown`) the form was last filled from: with New version
@@ -72,6 +75,8 @@ impl Default for ComposeForm {
             steps: image_studio::DRAFT_STEPS,
             guidance: image_studio::CFG_SCALE,
             loras: Vec::new(),
+            style_id: None,
+            style_follow: StyleFollow::Balanced,
             into: None,
             loaded: None,
             draft: None,
@@ -106,6 +111,7 @@ impl ComposeForm {
                 pictures: Vec::new(),
                 sentence: String::new(),
                 negative: None,
+                style_id: None,
                 into: None,
                 loaded: None,
                 draft: None,
@@ -116,6 +122,7 @@ impl ComposeForm {
                 pictures: old.pictures,
                 sentence: old.sentence,
                 negative: old.negative,
+                style_id: old.style_id,
                 into: old.into,
                 loaded: old.loaded,
                 draft: old.draft,
@@ -133,9 +140,12 @@ impl ComposeForm {
         if let Some(prompt) = s["prompt"].as_str() {
             self.keep_faces = prompt.contains(KEEP_FACES);
         }
-        self.negative = s["negative_prompt"].as_str().filter(|n| !n.is_empty()).map(str::to_string);
+        self.negative = super::user_negative(s);
+        let style_refs: Vec<PathBuf> =
+            s["style_references"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).map(PathBuf::from).collect();
         if let Some(refs) = s["references"].as_array() {
-            let files: Vec<PathBuf> = refs.iter().filter_map(|v| v.as_str()).map(PathBuf::from).filter(|p| p.is_file()).collect();
+            let files: Vec<PathBuf> =
+                refs.iter().filter_map(|v| v.as_str()).map(PathBuf::from).filter(|p| p.is_file() && !style_refs.contains(p)).collect();
             if !files.is_empty() {
                 self.pictures.clear();
                 for f in files {
@@ -172,6 +182,8 @@ impl ComposeForm {
         self.loras = s["loras"].as_array().map_or_else(Vec::new, |l| {
             l.iter().filter_map(|l| Some((l["file"].as_str()?.to_string(), l["strength"].as_f64().unwrap_or(1.0) as f32))).collect()
         });
+        self.style_id = s["style_id"].as_str().filter(|id| !id.is_empty()).map(str::to_string);
+        self.style_follow = s["style_follow"].as_str().and_then(StyleFollow::from_key).unwrap_or(StyleFollow::Balanced);
     }
 
     /// Add a picture (named after its asset, unique), unless it is in already or there are ten.
@@ -336,6 +348,7 @@ fn form(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Context) {
     let f = &mut studio.pics.compose;
     let live = !f.fast && f.guidance > 1.0;
     super::leave_out(ui, &mut f.negative, live);
+    super::style_picker::section(ui, studio, ctx, super::style_picker::StyleTarget::ImageCompose);
     let f = &mut studio.pics.compose;
     if !f.pictures.is_empty() {
         ui.horizontal_wrapped(|ui| {
@@ -620,7 +633,7 @@ fn footer(ui: &mut egui::Ui, studio: &mut Studio) {
         None => "The pictures' reading is kept between tries · each press makes a new picture".into(),
     };
     crate::ws::footer_note(ui, &note);
-    let est = studio.runner.estimate_image(&job(f, 0)).times(f.tries);
+    let est = studio.runner.estimate_image(&job(studio, 0)).times(f.tries);
     let ready = !f.pictures.is_empty() && !f.sentence.trim().is_empty() && crate::ui::qwen_ready(studio);
     let label = format!("Compose · {} tr{}", f.tries, if f.tries == 1 { "y" } else { "ies" });
     let r = crate::ui::run_button(ui, &label, est, ready);
@@ -631,7 +644,17 @@ fn footer(ui: &mut egui::Ui, studio: &mut Studio) {
 }
 
 /// One try as a job.
-fn job(f: &ComposeForm, seed: u64) -> ImageJob {
+fn job(studio: &Studio, seed: u64) -> ImageJob {
+    let f = &studio.pics.compose;
+    let style = super::style_picker::resolve_fields(studio, f.style_id.as_deref());
+    job_with_style(f, style, seed)
+}
+
+fn job_with_style(
+    f: &ComposeForm,
+    (style_id, style_name, style_description, style_negative, style_refs): (Option<String>, String, String, String, Vec<PathBuf>),
+    seed: u64,
+) -> ImageJob {
     let (width, height) = f.size();
     ImageJob {
         tool: ImageTool::Compose,
@@ -646,6 +669,12 @@ fn job(f: &ComposeForm, seed: u64) -> ImageJob {
         seed: Some(seed),
         transparent: if f.cut_out { Transparency::CutOut } else { Transparency::None },
         references: f.pictures.iter().map(|(p, _)| p.clone()).collect(),
+        style_id,
+        style_name,
+        style_description,
+        style_negative,
+        style_refs,
+        style_follow: f.style_follow,
         loras: super::generate::picked_loras(&f.loras),
         ..Default::default()
     }
@@ -659,7 +688,7 @@ pub(super) fn run(studio: &mut Studio, more: bool) {
     }
     let base = random_seed() % 1_000_000;
     let tries = if more { 1 } else { f.tries };
-    let jobs = (0..tries as u64).map(|k| job(f, base + k)).collect();
+    let jobs = (0..tries as u64).map(|k| job(studio, base + k)).collect();
     let into = if more { target(studio).map(|(id, _)| id).or_else(|| f.into.clone()) } else { target(studio).map(|(id, _)| id) };
     if let Some(id) = super::queue(studio, into, jobs) {
         studio.pics.compose.into = Some(id);
@@ -773,7 +802,7 @@ mod tests {
         f.add("/a.png".into(), "a knight");
         for fast in [false, true] {
             f.fast = fast;
-            let j = job(&f, 1);
+            let j = job_with_style(&f, (None, String::new(), String::new(), String::new(), Vec::new()), 1);
             assert_eq!(j.loras.iter().map(|l| (l.path.as_str(), l.multiplier)).collect::<Vec<_>>(), [("ink.safetensors", 0.8)]);
         }
     }
