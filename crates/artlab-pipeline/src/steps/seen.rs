@@ -79,9 +79,17 @@ impl Made {
                     {
                         add(&src.path, "the clip before the edit".into());
                     }
-                    for (p, what) in [(&job.start, "the picture the clip had to start from"), (&job.end, "the picture it had to end on")] {
-                        if let Some(p) = p {
-                            add(p, what.into());
+                    if let (Some(start), Some(end)) = (&job.start, &job.end)
+                        && start == end
+                    {
+                        add(start, "the picture the clip had to start and end on (seamless loop)".into());
+                    } else {
+                        for (p, what) in
+                            [(&job.start, "the picture the clip had to start from"), (&job.end, "the picture it had to end on")]
+                        {
+                            if let Some(p) = p {
+                                add(p, what.into());
+                            }
                         }
                     }
                     for (i, p) in job.pictures.iter().enumerate() {

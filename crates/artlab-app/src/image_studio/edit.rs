@@ -49,6 +49,8 @@ pub struct EditForm {
     /// Qwen-Image 2.1 Turbo: 8 steps, guidance 1 (docs/image-studio.md).
     pub fast: bool,
     pub tries: u32,
+    pub fixed_seed: bool,
+    pub seed: u64,
     pub steps: u32,
     pub guidance: f32,
     /// LoRA file (relative to the LoRA folder) → strength, for the ones switched on.
@@ -81,6 +83,8 @@ impl Default for EditForm {
             cut_out: false,
             fast: false,
             tries: 2,
+            fixed_seed: false,
+            seed: 42,
             steps: image_studio::EDIT_STEPS,
             guidance: image_studio::CFG_SCALE,
             loras: Vec::new(),
@@ -316,18 +320,18 @@ fn form(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Context) {
     theme::toggle_row(ui, &mut e.cut_out, "Transparent result", "cut out with BEN3 after the edit", true);
     super::fast_row(ui, &mut e.fast, &turbo);
     ui.add_space(4.0);
+    let dims = e.source.as_ref().and_then(|s| studio.meta.image_info(&s.file)).map(|(w, h, _)| (w, h));
+    let e = &mut studio.pics.edit;
     let tw = theme::tile_width(ui, 2);
     ui.horizontal(|ui| {
         theme::tile(ui, tw, "Tries", |ui| theme::stepper(ui, &mut e.tries, 1..=4));
-        theme::tile(ui, tw, "Size", |ui| {
-            let s = e.source.as_ref().and_then(|s| artlab_geo::picture::dimensions(&s.file).ok());
-            let text = s.map_or("—".into(), |(w, h)| {
-                let (dw, dh) = artlab_geo::studio::working_size(w, h, image_studio::WORK_PIXELS);
-                if (dw, dh) == (w, h) { format!("{w} × {h}") } else { format!("{dw} × {dh}, back to {w} × {h}") }
-            });
-            ui.label(RichText::new(text).size(12.5))
-        });
+        super::seed_tile(ui, tw, &mut e.fixed_seed, &mut e.seed);
     });
+    if let Some((w, h)) = dims {
+        let (dw, dh) = artlab_geo::studio::working_size(w, h, image_studio::WORK_PIXELS);
+        let text = if (dw, dh) == (w, h) { format!("Size: {w} × {h}") } else { format!("Size: {dw} × {dh}, back to {w} × {h}") };
+        ui.label(theme::weak(text));
+    }
 
     ui.add_space(8.0);
     borrow(ui, studio, ctx);
@@ -490,11 +494,12 @@ fn job_with_style(
 
 fn footer(ui: &mut egui::Ui, studio: &mut Studio) {
     let e = &studio.pics.edit;
+    let seeds = super::seed_note(e.tries, e.fixed_seed, e.seed);
     let note = match &e.source {
-        Some(s) if s.into.is_none() => "The 3D asset keeps its picture · the tries make a new picture",
-        _ => "Keeps the original · each try becomes a new version",
+        Some(s) if s.into.is_none() => format!("{seeds} · the 3D asset keeps its picture · tries make a new picture"),
+        _ => format!("{seeds} · keeps the original · each try becomes a new version"),
     };
-    crate::ws::footer_note(ui, note);
+    crate::ws::footer_note(ui, &note);
     let ready = e.source.is_some() && (!e.sentence.trim().is_empty() || e.style_id.is_some()) && crate::ui::qwen_ready(studio);
     let label = format!("Edit · {} tr{}", e.tries, if e.tries == 1 { "y" } else { "ies" });
     let r = crate::ui::run_button(ui, &label, studio.runner.estimate_image(&job(studio, None, 0)).times(e.tries), ready);
@@ -516,7 +521,7 @@ pub(super) fn run(studio: &mut Studio, one: Option<()>) {
         studio.toast("Say what should change (or pick an art style) first.", true);
         return;
     }
-    let tries = if one.is_some() { 1 } else { e.tries };
+    let more = one.is_some();
     // The marks as the picture the model reads, and as shapes; a file per run (runs wait in the queue).
     let mut marks_png = None;
     if !e.marks.is_empty() {
@@ -536,9 +541,14 @@ pub(super) fn run(studio: &mut Studio, one: Option<()>) {
         }
         marks_png = Some(png);
     }
-    let base = random_seed() % 1_000_000;
-    let jobs = (0..tries as u64).map(|k| job(studio, marks_png.clone(), base + k)).collect();
+    let e = &studio.pics.edit;
+    let seeds = super::run_seeds(e.tries, e.fixed_seed, e.seed, more, random_seed());
+    let tries = seeds.len() as u64;
+    let jobs = seeds.into_iter().map(|s| job(studio, marks_png.clone(), s)).collect();
     if let Some(id) = super::queue(studio, src.into.clone(), jobs) {
+        if !more && studio.pics.edit.fixed_seed {
+            studio.pics.edit.seed += tries;
+        }
         if let Some(s) = studio.pics.edit.source.as_mut() {
             s.into = Some(id);
         }
@@ -820,17 +830,25 @@ mod tests {
 
     #[test]
     fn an_edit_draws_with_its_loras_also_when_fast() {
-        let mut e = EditForm { sentence: "make it ink".into(), loras: vec![("ink.safetensors".into(), 0.75)], ..Default::default() };
+        let mut e = EditForm {
+            sentence: "make it ink".into(),
+            fixed_seed: true,
+            seed: 777,
+            loras: vec![("ink.safetensors".into(), 0.75)],
+            ..Default::default()
+        };
         for fast in [false, true] {
             e.fast = fast;
             let j = job_with_style(&e, (None, String::new(), String::new(), String::new(), Vec::new()), None, 1);
             assert_eq!(j.loras.iter().map(|l| (l.path.as_str(), l.multiplier)).collect::<Vec<_>>(), [("ink.safetensors", 0.75)]);
         }
+        assert_eq!(super::super::run_seeds(3, e.fixed_seed, e.seed, false, 999), vec![777, 778, 779]);
+        assert_eq!(super::super::run_seeds(3, e.fixed_seed, e.seed, true, 1_000_555), vec![555]);
         let mut inputs = e.clone();
         inputs.start_over(What::Inputs, EditForm::default());
-        assert_eq!(inputs.loras.len(), 1);
+        assert_eq!((inputs.loras.len(), inputs.fixed_seed, inputs.seed), (1, true, 777));
         let mut settings = e;
         settings.start_over(What::Settings, EditForm::default());
-        assert!(settings.loras.is_empty());
+        assert!(settings.loras.is_empty() && !settings.fixed_seed && settings.seed == 42);
     }
 }

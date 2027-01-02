@@ -40,6 +40,8 @@ pub struct ComposeForm {
     pub shape: usize,
     pub full: bool,
     pub tries: u32,
+    pub fixed_seed: bool,
+    pub seed: u64,
     pub steps: u32,
     pub guidance: f32,
     /// LoRA file (relative to the LoRA folder) → strength, for the ones switched on.
@@ -72,6 +74,8 @@ impl Default for ComposeForm {
             shape: 0,
             full: false,
             tries: 2,
+            fixed_seed: false,
+            seed: 42,
             steps: image_studio::DRAFT_STEPS,
             guidance: image_studio::CFG_SCALE,
             loras: Vec::new(),
@@ -132,7 +136,7 @@ impl ComposeForm {
     }
 
     /// Fill the form from a Compose picture's record (New version): pictures, sentence, leave out, shape, size,
-    /// quality, background and LoRAs. The number of tries stays.
+    /// quality, background, LoRAs and seed. The number of tries stays.
     pub fn take(&mut self, s: &serde_json::Value, name_of: impl Fn(&std::path::Path) -> String) {
         if let Some(typed) = s["typed"].as_str().or(s["prompt"].as_str()) {
             self.sentence = typed.replace(KEEP_FACES, "").trim().to_string();
@@ -182,6 +186,9 @@ impl ComposeForm {
         self.loras = s["loras"].as_array().map_or_else(Vec::new, |l| {
             l.iter().filter_map(|l| Some((l["file"].as_str()?.to_string(), l["strength"].as_f64().unwrap_or(1.0) as f32))).collect()
         });
+        if let Some(seed) = s["seed"].as_u64() {
+            self.seed = seed;
+        }
         self.style_id = s["style_id"].as_str().filter(|id| !id.is_empty()).map(str::to_string);
         self.style_follow = s["style_follow"].as_str().and_then(StyleFollow::from_key).unwrap_or(StyleFollow::Balanced);
     }
@@ -236,6 +243,11 @@ impl ComposeForm {
 
     fn name(&self, i: usize) -> String {
         self.pictures.get(i).map_or_else(|| format!("picture {}", i + 1), |(_, n)| format!("@{n}"))
+    }
+
+    /// The seeds for a Compose press (`more`: "One more" always draws a fresh seed).
+    fn run_seeds(&self, more: bool, random: u64) -> Vec<u64> {
+        super::run_seeds(self.tries, self.fixed_seed, self.seed, more, random)
     }
 }
 
@@ -459,13 +471,12 @@ fn form(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Context) {
     let tw = theme::tile_width(ui, 2);
     ui.horizontal(|ui| {
         theme::tile(ui, tw, "Tries", |ui| theme::stepper(ui, &mut f.tries, 1..=4));
-        theme::tile(ui, tw, "Each picture read at", |ui| {
-            let n = f.pictures.len().max(1) as u64;
-            let per = (image_studio::COMPOSE_REF_PIXELS / n).min(1024 * 1024);
-            let side = (per as f64).sqrt().round() as u32;
-            ui.label(RichText::new(format!("about {side}²")).size(12.5))
-        });
+        super::seed_tile(ui, tw, &mut f.fixed_seed, &mut f.seed);
     });
+    let n = f.pictures.len().max(1) as u64;
+    let per = (image_studio::COMPOSE_REF_PIXELS / n).min(1024 * 1024);
+    let side = (per as f64).sqrt().round() as u32;
+    ui.label(theme::weak(format!("Each picture read at about {side}²")));
     if theme::fold(ui, "pic-compose-adv", "Advanced", false) {
         if f.fast {
             ui.label(theme::weak(format!("Fast draws as the set says: {}.", turbo.words)));
@@ -615,8 +626,13 @@ fn to_version(studio: &mut Studio) {
             f.draft = Some(Box::new(ComposeForm { draft: None, loaded: None, ..f.clone() }));
         }
     }
+    let had_seed = made_with(studio).and_then(|(_, s)| s["seed"].as_u64()).is_some();
     load_shown(studio);
-    studio.pics.compose.as_version = true;
+    let f = &mut studio.pics.compose;
+    f.as_version = true;
+    if had_seed {
+        f.fixed_seed = true;
+    }
 }
 
 /// New picture: the draft put aside, else an empty form.
@@ -628,9 +644,10 @@ fn to_new(studio: &mut Studio) {
 
 fn footer(ui: &mut egui::Ui, studio: &mut Studio) {
     let f = &studio.pics.compose;
+    let seeds = super::seed_note(f.tries, f.fixed_seed, f.seed);
     let note = match target(studio) {
-        Some((_, name)) => format!("The pictures' reading is kept between tries · versions of “{}”", truncate(&name, 20)),
-        None => "The pictures' reading is kept between tries · each press makes a new picture".into(),
+        Some((_, name)) => format!("{seeds} · versions of “{}”", truncate(&name, 20)),
+        None => format!("{seeds} · each press makes a new picture"),
     };
     crate::ws::footer_note(ui, &note);
     let est = studio.runner.estimate_image(&job(studio, 0)).times(f.tries);
@@ -686,11 +703,14 @@ pub(super) fn run(studio: &mut Studio, more: bool) {
     if f.pictures.is_empty() || f.sentence.trim().is_empty() {
         return studio.toast("Add the pictures and say what the new picture shows first.", true);
     }
-    let base = random_seed() % 1_000_000;
-    let tries = if more { 1 } else { f.tries };
-    let jobs = (0..tries as u64).map(|k| job(studio, base + k)).collect();
+    let seeds = f.run_seeds(more, random_seed());
+    let tries = seeds.len() as u64;
+    let jobs = seeds.into_iter().map(|s| job(studio, s)).collect();
     let into = if more { target(studio).map(|(id, _)| id).or_else(|| f.into.clone()) } else { target(studio).map(|(id, _)| id) };
     if let Some(id) = super::queue(studio, into, jobs) {
+        if !more && studio.pics.compose.fixed_seed {
+            studio.pics.compose.seed += tries;
+        }
         studio.pics.compose.into = Some(id);
         // The form is what was just sent: New version mustn't refill it from the picture's current version.
         studio.pics.compose.loaded = studio.pics.shown.clone();
@@ -827,28 +847,34 @@ mod tests {
             "typed": "@knight in @tavern",
             "negative_prompt": "blur",
             "width": 1344, "height": 768,
-            "steps": 30, "cfg_scale": 3.5,
+            "steps": 30, "cfg_scale": 3.5, "seed": 777,
             "transparent": "CutOut",
             "references": [a.display().to_string(), b.display().to_string()],
             "loras": [{ "file": "ink.safetensors", "strength": 0.7 }],
             "turbo": false,
         });
-        let mut f = ComposeForm { tries: 4, as_version: true, ..Default::default() };
+        let mut f = ComposeForm { tries: 4, fixed_seed: true, as_version: true, ..Default::default() };
         f.take(&rec, file_name);
         assert_eq!(f.sentence, "@knight in @tavern");
         assert!(f.keep_faces && f.cut_out && !f.fast);
         assert_eq!(f.negative.as_deref(), Some("blur"));
         assert_eq!(f.pictures.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(), ["knight", "tavern"]);
-        assert_eq!((f.steps, f.guidance, f.tries), (30, 3.5, 4));
+        assert_eq!((f.steps, f.guidance, f.tries, f.seed), (30, 3.5, 4, 777));
         assert_eq!(f.loras, vec![("ink.safetensors".to_string(), 0.7)]);
         assert!(!f.full);
-        // Start over Inputs clears as_version and inputs while keeping settings.
+        // Start over Inputs clears as_version and inputs while keeping settings (including seed controls).
         let mut inputs = f.clone();
         inputs.start_over(What::Inputs, ComposeForm::default());
         assert!(
-            !inputs.as_version && inputs.sentence.is_empty() && inputs.pictures.is_empty() && inputs.cut_out && inputs.loras.len() == 1
+            !inputs.as_version
+                && inputs.sentence.is_empty()
+                && inputs.pictures.is_empty()
+                && inputs.cut_out
+                && inputs.fixed_seed
+                && inputs.seed == 777
+                && inputs.loras.len() == 1
         );
-        // Start over Settings keeps as_version and inputs while resetting settings.
+        // Start over Settings keeps as_version and inputs while resetting settings (including seed controls).
         let mut settings = f.clone();
         settings.start_over(What::Settings, ComposeForm::default());
         assert!(
@@ -856,7 +882,18 @@ mod tests {
                 && settings.sentence == "@knight in @tavern"
                 && settings.pictures.len() == 2
                 && !settings.cut_out
+                && !settings.fixed_seed
+                && settings.seed == 42
                 && settings.loras.is_empty()
         );
+    }
+
+    #[test]
+    fn compose_seeds_follow_fixed_or_random_mode() {
+        let mut f = ComposeForm { tries: 3, fixed_seed: true, seed: 100, ..Default::default() };
+        assert_eq!(f.run_seeds(false, 999), vec![100, 101, 102]);
+        assert_eq!(f.run_seeds(true, 1_000_555), vec![555], "One more always picks a fresh seed");
+        f.fixed_seed = false;
+        assert_eq!(f.run_seeds(false, 1_000_250), vec![250, 251, 252]);
     }
 }

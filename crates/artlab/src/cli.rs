@@ -1091,10 +1091,23 @@ pub enum VideoCmd {
     },
     /// Bring in a video file of yours as a new video (kept as MP4 at 24 fps), to extend, upscale, finish or refer to.
     Import { file: PathBuf },
-    /// The prompt helper (docs/prompt-helper.md): the words in MiniMax H3's form (printed). With --extend, what happens next in that
-    /// video, from its last frame and what it was made from; with --edit, the change spelled out, from its frames.
+    /// The prompt helper (docs/prompt-helper.md): the words in MiniMax H3's form (printed). With --start / --end / --loop,
+    /// looks at the keyframe picture(s); with --extend, what happens next in that video, from its last frame and what it was
+    /// made from; with --edit, the change spelled out, from its frames.
     Words {
         words: String,
+        /// Start picture (first frame): a file or a Library asset id.
+        #[arg(long, conflicts_with_all = ["extend", "edit"])]
+        start: Option<String>,
+        /// End picture (last frame): a file or a Library asset id.
+        #[arg(long, conflicts_with_all = ["extend", "edit"])]
+        end: Option<String>,
+        /// End on the start picture (seamless loop).
+        #[arg(long = "loop", requires = "start", conflicts_with_all = ["end", "extend", "edit"])]
+        loop_: bool,
+        /// Only the picture: for a clip without sound.
+        #[arg(long, conflicts_with_all = ["extend", "edit"])]
+        silent: bool,
         #[arg(long)]
         extend: Option<String>,
         #[arg(long, conflicts_with = "extend")]
@@ -2943,7 +2956,7 @@ fn video(runner: &Runner, rx: &mpsc::Receiver<Event>, cmd: VideoCmd) -> Result<(
             }
             print_videos(&lib, &a.id)?;
         }
-        VideoCmd::Words { words, extend, edit, refs, new_sound, version: v, seconds, wording } => {
+        VideoCmd::Words { words, start, end, loop_, silent, extend, edit, refs, new_sound, version: v, seconds, wording } => {
             use artlab_pipeline::{WordsJob, WordsTask, words as helper};
             let clip = |id: &str| -> Result<PathBuf> {
                 let (a, i) = version(id, v)?;
@@ -2956,8 +2969,11 @@ fn video(runner: &Runner, rx: &mpsc::Receiver<Event>, cmd: VideoCmd) -> Result<(
                     artlab_pipeline::video_edit::edit_words(&lib, &clip(&id)?, &words, &pictures, new_sound, "", "")?
                 }
                 _ => {
-                    let text = helper::video_words_ask(&words, seconds, false, &[], "", "", &[]);
-                    WordsJob { task: WordsTask::VideoWords, text, ..Default::default() }
+                    let start = start.map(|s| media_file(&lib, &s)).transpose()?;
+                    let end = if loop_ { None } else { end.map(|s| media_file(&lib, &s)).transpose()? };
+                    let (frames, pictures) = helper::video_keyframe_pictures(start.as_deref(), end.as_deref(), loop_);
+                    let text = helper::video_words_ask(&words, seconds, silent, &[], "", "", &[], frames);
+                    WordsJob { task: WordsTask::VideoWords, text, pictures, ..Default::default() }
                 }
             };
             let w = ask_helper(runner, rx, job, wording.as_deref())?;

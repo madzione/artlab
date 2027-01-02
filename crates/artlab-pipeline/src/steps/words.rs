@@ -349,13 +349,45 @@ them and how.\n\
 overall_soundscape: the ambience and sound effects over the whole clip.\n\
 non_diegetic_music: the music under it (genre, instruments, mood, tempo), or \"none\".\n\
 Fit the action to the length you are given: what fits in that many seconds, no more. Keep every name that starts \
-with @ exactly as written (they stand for reference pictures, clips and sounds). If pictures are given, the first is \
-the clip's first frame (or its references): describe its subject, place and style faithfully and continue from it. \
+with @ exactly as written (they stand for reference pictures, clips and sounds). If pictures are given, follow \
+their exact roles as stated in the request (start frame, end frame, both start and end frames, a seamless loop on \
+one frame, or @name references): examine every picture carefully and ground the visual style, subjects, clothing, \
+objects, setting, framing and lighting directly in what is shown, never ignoring or contradicting the pictures. \
 Keep everything the person asked for, nudity, sexuality, violence or gore included, plainly and without softening, \
 covering up or moralising; anyone nude or in a sexual situation is an adult. If the clip is to be silent, write \
 only the description line. Answer with the lines only: no preamble, no markdown.";
 
-/// What the person gave for a video: the idea, its length, spoken lines, sound and music, references.
+/// Which keyframe pictures go with a video prompt request (in the same order as [`WordsJob::pictures`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VideoFrames {
+    /// Text-only, or reference pictures described via `refs`.
+    #[default]
+    None,
+    /// One picture: the clip's first frame (start frame).
+    Start,
+    /// One picture: the clip's last frame (end frame).
+    End,
+    /// Two pictures: picture 1 is the first frame, picture 2 is the last frame.
+    StartAndEnd,
+    /// One picture: both the first frame and the last frame (seamless loop).
+    Loop,
+}
+
+/// Resolve Generate's start/end/loop slots into the keyframe role and ordered picture list for the prompt helper.
+pub fn video_keyframe_pictures(start: Option<&Path>, end: Option<&Path>, looped: bool) -> (VideoFrames, Vec<PathBuf>) {
+    match (start, if looped { None } else { end }) {
+        (Some(s), _) if looped => (VideoFrames::Loop, vec![s.to_path_buf()]),
+        (Some(s), Some(e)) if s == e => (VideoFrames::Loop, vec![s.to_path_buf()]),
+        (Some(s), Some(e)) => (VideoFrames::StartAndEnd, vec![s.to_path_buf(), e.to_path_buf()]),
+        (Some(s), None) => (VideoFrames::Start, vec![s.to_path_buf()]),
+        (None, Some(e)) => (VideoFrames::End, vec![e.to_path_buf()]),
+        (None, None) => (VideoFrames::None, vec![]),
+    }
+}
+
+/// What the person gave for a video: the start/end keyframe role, the idea, its length, spoken lines, sound and music,
+/// and references.
+#[allow(clippy::too_many_arguments)]
 pub fn video_words_ask(
     idea: &str,
     seconds: f32,
@@ -364,8 +396,61 @@ pub fn video_words_ask(
     sound: &str,
     music: &str,
     refs: &[(String, &str)],
+    frames: VideoFrames,
 ) -> String {
-    let mut s = format!("The idea: {}\nLength: {seconds:.1} seconds.", idea.trim());
+    let mut s = String::new();
+    match frames {
+        VideoFrames::None => {}
+        VideoFrames::Start => {
+            s.push_str(
+                "Picture 1 is the clip's first frame (start frame). Examine it closely and anchor [Shot 1] directly in what \
+                 it shows—matching its exact subject(s), appearance, clothing, pose, objects, setting, framing, lighting, \
+                 colours and visual style—then animate and continue from it according to the idea. Do not replace, omit \
+                 or contradict anything visible in the picture.\n",
+            );
+        }
+        VideoFrames::End => {
+            s.push_str(
+                "Picture 1 is the clip's last frame (end frame), not the first frame. Examine it closely and build the \
+                 clip toward it: describe a coherent opening and continuous motion that arrive naturally and faithfully at \
+                 the exact subject(s), appearance, clothing, pose, objects, setting, framing, lighting, colours and visual \
+                 style shown in Picture 1 by the end. Do not replace, omit or contradict anything visible in the picture.\n",
+            );
+        }
+        VideoFrames::StartAndEnd => {
+            s.push_str(
+                "You are given 2 pictures in order: Picture 1 is the clip's first frame (start frame), and Picture 2 is \
+                 the clip's last frame (end frame). Examine BOTH pictures closely. Open [Shot 1] directly from the exact \
+                 subject(s), appearance, clothing, pose, objects, setting, framing, lighting and visual style shown in \
+                 Picture 1, and describe the continuous action, camera movement and visual transitions over the clip so it \
+                 arrives naturally and faithfully at the exact subject(s), pose, composition, lighting and scene shown in \
+                 Picture 2 by the end. Account for every visible change between Picture 1 and Picture 2 while keeping \
+                 shared elements consistent. Do not invent an unrelated scene or contradict either picture.\n",
+            );
+        }
+        VideoFrames::Loop => {
+            s.push_str(
+                "Picture 1 is both the clip's first frame and its last frame (a seamless loop). Examine it closely and \
+                 anchor [Shot 1] directly in what it shows—matching its exact subject(s), appearance, clothing, pose, \
+                 objects, setting, framing, lighting, colours and visual style—animate the motion in the idea, and bring \
+                 every moving element and the camera smoothly back to the exact starting state shown in Picture 1 by the \
+                 end so the clip loops seamlessly. Do not replace, omit or contradict anything visible in the picture.\n",
+            );
+        }
+    }
+    let idea = idea.trim();
+    let idea = if !idea.is_empty() {
+        idea
+    } else {
+        match frames {
+            VideoFrames::StartAndEnd => "smoothly transition from the start frame to the end frame",
+            VideoFrames::Loop => "gentle, natural looping motion starting from and returning to this frame",
+            VideoFrames::Start => "bring this first frame to life with natural motion",
+            VideoFrames::End => "build naturally into this final frame",
+            VideoFrames::None => "",
+        }
+    };
+    s.push_str(&format!("The idea: {idea}\nLength: {seconds:.1} seconds."));
     if silent {
         s.push_str("\nThe clip is silent: write only the description line.");
     } else {
@@ -380,8 +465,17 @@ pub fn video_words_ask(
             s.push_str(&format!("\nMusic: {}", music.trim()));
         }
     }
+    let mut pic_idx = 0usize;
     for (name, what) in refs {
-        s.push_str(&format!("\n@{name} is a reference {what}."));
+        if *what == "picture" && pic_idx < 4 {
+            pic_idx += 1;
+            s.push_str(&format!("\nPicture {pic_idx} is the reference picture @{name}."));
+        } else {
+            s.push_str(&format!("\n@{name} is a reference {what}."));
+        }
+    }
+    if pic_idx > 0 {
+        s.push_str("\nExamine the reference picture(s) closely and describe each @name's appearance, setting and style faithfully from its picture.");
     }
     s
 }
@@ -1161,8 +1255,13 @@ pub async fn run(r: &Resolved, lib: &Library, job: &WordsJob, on: On<'_>, cancel
     if let WordsTask::ChangeSeen(kind) = job.task {
         return super::seen::run(r, lib, kind, job, on, cancel).await;
     }
-    let work = lib.words_work();
+    if !job.pictures.is_empty() {
+        ensure!(model.mmproj.is_some(), "The prompt helper in use can't see pictures: its set has no vision file (Setup › Prompt helper).");
+    }
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let work = lib.words_work().join(format!("words-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     std::fs::create_dir_all(&work)?;
+    let _guard = super::WorkDirGuard(work.clone());
     let pictures = job.pictures.iter().enumerate().map(|(i, p)| small_copy(p, &work, i)).collect::<Result<Vec<_>>>()?;
     let mut system = match (&model.system, job.task) {
         _ if job.instruction.as_deref().is_some_and(|t| !t.trim().is_empty()) => job.instruction.clone().unwrap_or_default(),
@@ -1193,7 +1292,7 @@ pub async fn run(r: &Resolved, lib: &Library, job: &WordsJob, on: On<'_>, cancel
         WordsTask::Blend => (blend_ask(&job.text, &record, &brief), 600, 0.7),
         WordsTask::Cover => (cover_ask(&job.text, &record), 800, 1.0),
         WordsTask::TrackList => (track_list_ask(&job.text, &record, &brief), 400 + 150 * record.count.max(1), 1.0),
-        WordsTask::VideoWords => (job.text.trim().to_string(), 1_500, 0.9),
+        WordsTask::VideoWords => (job.text.trim().to_string(), 1_500, if job.pictures.is_empty() { 0.9 } else { 0.6 }),
         WordsTask::VideoEditWords => (job.text.trim().to_string(), 2_000, 0.7),
         WordsTask::Lyrics => {
             let angle = LYRIC_ANGLES[(fresh_entropy() as usize) % LYRIC_ANGLES.len()];
@@ -1316,18 +1415,52 @@ mod tests {
             &[("the knight".into(), "German".into(), "Halt!".into())],
             "wind",
             "",
-            &[("knight".into(), "picture")],
+            &[("knight".into(), "picture"), ("theme".into(), "sound"), ("gate".into(), "picture")],
+            VideoFrames::None,
         );
         for want in [
             "The idea: @knight at a gate",
             "5.2 seconds",
             "the knight says, in German: \"Halt!\"",
             "Sounds: wind",
-            "@knight is a reference picture",
+            "Picture 1 is the reference picture @knight.",
+            "@theme is a reference sound.",
+            "Picture 2 is the reference picture @gate.",
+            "Examine the reference picture(s) closely",
         ] {
             assert!(s.contains(want), "{want} missing in {s}");
         }
-        assert!(video_words_ask("x", 4.0, true, &[], "wind", "", &[]).contains("silent"));
+        assert!(video_words_ask("x", 4.0, true, &[], "wind", "", &[], VideoFrames::None).contains("silent"));
+    }
+
+    #[test]
+    fn the_video_brief_describes_start_end_and_loop_frames() {
+        let a = Path::new("/tmp/a.png");
+        let b = Path::new("/tmp/b.png");
+        assert_eq!(video_keyframe_pictures(None, None, false), (VideoFrames::None, vec![]));
+        assert_eq!(video_keyframe_pictures(Some(a), None, false), (VideoFrames::Start, vec![a.to_path_buf()]));
+        assert_eq!(video_keyframe_pictures(None, Some(b), false), (VideoFrames::End, vec![b.to_path_buf()]));
+        assert_eq!(video_keyframe_pictures(Some(a), Some(b), false), (VideoFrames::StartAndEnd, vec![a.to_path_buf(), b.to_path_buf()]));
+        assert_eq!(
+            video_keyframe_pictures(Some(a), Some(b), true),
+            (VideoFrames::Loop, vec![a.to_path_buf()]),
+            "loop ignores a stale end frame"
+        );
+        assert_eq!(video_keyframe_pictures(Some(a), Some(a), false), (VideoFrames::Loop, vec![a.to_path_buf()]));
+
+        let start = video_words_ask("zoom in", 5.0, false, &[], "", "", &[], VideoFrames::Start);
+        assert!(start.starts_with("Picture 1 is the clip's first frame (start frame)."));
+
+        let end = video_words_ask("zoom out", 5.0, false, &[], "", "", &[], VideoFrames::End);
+        assert!(end.starts_with("Picture 1 is the clip's last frame (end frame), not the first frame."));
+
+        let both = video_words_ask("", 5.0, false, &[], "", "", &[], VideoFrames::StartAndEnd);
+        assert!(both.contains("Picture 1 is the clip's first frame (start frame)"));
+        assert!(both.contains("Picture 2 is the clip's last frame (end frame)"));
+        assert!(both.contains("The idea: smoothly transition from the start frame to the end frame"));
+
+        let looped = video_words_ask("cloak ripples", 5.0, false, &[], "", "", &[], VideoFrames::Loop);
+        assert!(looped.starts_with("Picture 1 is both the clip's first frame and its last frame (a seamless loop)."));
     }
 
     #[test]
