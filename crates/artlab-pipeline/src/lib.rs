@@ -58,7 +58,7 @@ pub use steps::voice::{
     self as voice, CONVERTING_VOICE, ConvertedOutput, DEFAULT_SAMPLE_TEXT, DESIGNING_VOICE, IMPORTING_VOICE, VoiceConvertJob,
     VoiceDesignJob, VoiceImportJob,
 };
-pub use steps::words::{self as words, MusicBrief, PromptKind, RecordBrief, Whose, Words, WordsJob, WordsTask};
+pub use steps::words::{self as words, MusicBrief, PromptKind, RecordBrief, VideoFrames, Whose, Words, WordsJob, WordsTask};
 pub use steps::{
     FixPreview, FrontReport, GameReadyReport, LatoReach, LodReport, ModelDetail, MoveJob, MoveReport, PropReport, RigLabels, RigReport,
     SKINS_DIR_NAME, SheetPropReady, SheetReadyReport, SideReport, SideTry, SidesReport, Skin, SkinJob, SkinRecord, SkinStage, SplitReport,

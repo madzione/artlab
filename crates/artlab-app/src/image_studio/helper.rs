@@ -301,14 +301,15 @@ fn improve_inputs(studio: &mut Studio, target: HelperFor) -> Option<WordsJob> {
             } else {
                 vec![]
             };
-            let secs = artlab_engines::video::seconds_of(artlab_engines::video::frames_for(f.seconds));
-            let text = words::video_words_ask(&f.words, secs, f.silent, &lines, &f.sound, &f.music, &refs);
-            // The helper sees the start picture, or the reference pictures.
-            let pictures: Vec<PathBuf> = if refs_on {
-                f.refs.iter().filter(|(p, _)| RefKind::of(p) == Some(RefKind::Picture)).map(|(p, _)| p.clone()).take(4).collect()
+            let (frames, pictures) = if refs_on {
+                let pics =
+                    f.refs.iter().filter(|(p, _)| RefKind::of(p) == Some(RefKind::Picture)).map(|(p, _)| p.clone()).take(4).collect();
+                (words::VideoFrames::None, pics)
             } else {
-                f.start.iter().chain(f.end.iter()).cloned().collect()
+                words::video_keyframe_pictures(f.start.as_deref(), f.end.as_deref(), f.looped)
             };
+            let secs = artlab_engines::video::seconds_of(artlab_engines::video::frames_for(f.seconds));
+            let text = words::video_words_ask(&f.words, secs, f.silent, &lines, &f.sound, &f.music, &refs, frames);
             Some(WordsJob { task: WordsTask::VideoWords, text, pictures, ..Default::default() })
         }
     }
@@ -382,6 +383,13 @@ pub(crate) fn row(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Context, t
             HelperFor::Lyrics => !studio.music.form.words.trim().is_empty() || !studio.music.form.lyrics.trim().is_empty(),
             // Written from the record.
             HelperFor::Cover => true,
+            // Start/end frames give the helper enough to write a prompt from even before typing an idea.
+            HelperFor::VideoWords
+                if studio.video.tool == crate::video_studio::VideoPanel::Generate
+                    && (studio.video.form.start.is_some() || studio.video.form.end.is_some()) =>
+            {
+                true
+            }
             _ => !words(studio, target).trim().is_empty(),
         };
         let has_pictures = match target {
@@ -425,7 +433,7 @@ pub(crate) fn row(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Context, t
                 }
                 HelperFor::Blend | HelperFor::TrackList => "",
                 HelperFor::VideoWords => {
-                    "Writes MiniMax H3's own form: shot by shot with times, camera and light, the spoken lines in place, the sounds and the music; it looks at the pictures picked"
+                    "Writes MiniMax H3's own form: shot by shot with times, camera and light, the spoken lines in place, the sounds and the music; it looks at the start/end or reference pictures picked"
                 }
                 HelperFor::VideoEdit => {
                     "Looks at the clip's first, middle and last frame and the pictures, and spells the edit out: what changes, how it looks, what stays"
@@ -1041,5 +1049,42 @@ mod tests {
         let b4 = fourth.music.unwrap();
         assert_eq!(b4.lyrics, "a brand new theme");
         assert!(b4.avoid_lyrics.is_empty());
+    }
+
+    #[test]
+    fn video_prompt_improvement_passes_start_end_and_loop_frames_explicitly() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = crate::state::tests::studio_in(dir.path());
+        let start = dir.path().join("start.png");
+        let end = dir.path().join("end.png");
+        s.video.tool = crate::video_studio::VideoPanel::Generate;
+        s.video.form.words = "camera glides forward".into();
+
+        // Start frame only.
+        s.video.form.start = Some(start.clone());
+        let j = improve_inputs(&mut s, HelperFor::VideoWords).unwrap();
+        assert_eq!(j.pictures, vec![start.clone()]);
+        assert!(j.text.contains("Picture 1 is the clip's first frame (start frame)"));
+
+        // Start and end frames.
+        s.video.form.end = Some(end.clone());
+        let j = improve_inputs(&mut s, HelperFor::VideoWords).unwrap();
+        assert_eq!(j.pictures, vec![start.clone(), end.clone()]);
+        assert!(j.text.contains("Picture 1 is the clip's first frame (start frame)"));
+        assert!(j.text.contains("Picture 2 is the clip's last frame (end frame)"));
+
+        // Seamless loop ignores any stale end frame.
+        s.video.form.looped = true;
+        let j = improve_inputs(&mut s, HelperFor::VideoWords).unwrap();
+        assert_eq!(j.pictures, vec![start.clone()]);
+        assert!(j.text.contains("seamless loop"));
+        assert!(!j.text.contains("Picture 2"));
+
+        // End frame only.
+        s.video.form.looped = false;
+        s.video.form.start = None;
+        let j = improve_inputs(&mut s, HelperFor::VideoWords).unwrap();
+        assert_eq!(j.pictures, vec![end.clone()]);
+        assert!(j.text.contains("Picture 1 is the clip's last frame (end frame), not the first frame"));
     }
 }
