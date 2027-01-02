@@ -1756,26 +1756,28 @@ pub const SD_VULKAN: SourceBuild = SourceBuild {
     files: &[],
 };
 
-/// llama.cpp b13435 (docs/prompt-helper.md): `llama-server` runs the prompt helper (Gemma 4 12B Heretic), describes
-/// pictures and videos, and hears songs for Describe a song (docs/prompt-helper.md#describe-a-song). The patch is for the last:
-/// llama.cpp's sound encoder for Qwen2.5-Omni differs from upstream's, and the ACE-Step Captioner mishears with it; nothing else runs
-/// through that code. Bump the `-aN` in `dir` when the patch changes.
+/// llama.cpp 1.3.0 (`v1.3.0` / `b13865`, docs/prompt-helper.md): `llama-server` runs the prompt helper (Gemma 4 12B Heretic),
+/// describes pictures and videos, and hears songs for Describe a song (docs/prompt-helper.md#describe-a-song). The patch is for
+/// the last: llama.cpp's sound encoder for Qwen2.5-Omni differs from upstream's, and the ACE-Step Captioner mishears with it;
+/// nothing else runs through that code. Bump the `-aN` in `dir` when the patch changes.
 pub const LLAMA_QWEN2A_PATCH: Patch =
     Patch { name: "llama-qwen2a-encoder.patch", dir: "", diff: include_str!("../patches/llama-qwen2a-encoder.patch") };
 
 pub const LLAMA_VULKAN: SourceBuild = SourceBuild {
     id: "llama-vulkan",
     label: "llama.cpp (prompt helper, Describe a song)",
-    version: "b13435",
+    version: "1.3.0",
     repo: "https://github.com/ggml-org/llama.cpp.git",
-    commit: "0c93da0d76cbbb62489684e048407cfeff73bd31",
-    dir: "llama-0c93da0-a1",
+    commit: "f1abd29bce8675f9c57a8d970e8a520b37f87b2a",
+    dir: "llama-1.3.0-a1",
     system: BuildSystem::CMake {
         flags: &[
             "-DGGML_VULKAN=ON",
+            "-DLLAMA_BUILD_IS_DEV=OFF",
             "-DLLAMA_BUILD_TESTS=OFF",
             "-DLLAMA_BUILD_EXAMPLES=OFF",
             "-DLLAMA_BUILD_UI=OFF",
+            "-DLLAMA_USE_PREBUILT_UI=OFF",
             "-DLLAMA_OPENSSL=OFF",
         ],
         targets: &["llama-server"],
