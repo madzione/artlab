@@ -227,6 +227,9 @@ pub struct GenForm {
     pub sampler: String,
     /// The model steps, guidance and sampler were last set for (they reset when it changes).
     pub for_model: Option<artlab_core::settings::ImageModel>,
+    /// Optional art style from the Art Style Library applied to 3D › Picture.
+    pub style_id: Option<String>,
+    pub style_follow: artlab_pipeline::StyleFollow,
 }
 
 impl GenForm {
@@ -245,6 +248,8 @@ impl GenForm {
             cfg: settings.picture.qwen_cfg_scale,
             sampler: "euler".into(),
             for_model: None,
+            style_id: None,
+            style_follow: artlab_pipeline::StyleFollow::Balanced,
         }
     }
 }
@@ -398,6 +403,10 @@ pub enum HelperFor {
     Blend,
     /// Songs thought up for a record.
     TrackList,
+    /// Image › Styles (Create tab): extracted visual art style description from a picture.
+    StyleCreateDesc,
+    /// Image › Styles (Import tab): extracted visual art style description from a picture.
+    StyleImportDesc,
 }
 
 /// The prompt helper's run: the task, where its answer goes, and the words before it (for Undo).
@@ -590,6 +599,10 @@ pub enum FilePurpose {
     LoadMask,
     /// Image › Generate: a sketch picture to bring in.
     LoadSketch,
+    /// Image › Styles: reference picture(s) to import into a new art style.
+    StyleRef,
+    /// Image › Styles: reference picture(s) to import into an existing art style.
+    AddStyleRef(String),
     /// Image › Extract: the folder these pictures go into, and what each is called there (without an ending).
     SavePictures(Vec<(PathBuf, String)>),
     /// Image › Compose: a picture file to add.
@@ -598,6 +611,8 @@ pub enum FilePurpose {
     ImportPictures,
     /// Image › Generate: a picture to describe (the prompt helper).
     DescribePicture,
+    /// Image › Styles: a picture whose visual art style is extracted by the prompt helper.
+    DescribeStyle(HelperFor),
     /// Video › Generate and References: a clip to describe (docs/prompt-helper.md#describe-a-video).
     DescribeVideo,
     /// Music › Generate and Records' artist style: a song to describe (docs/prompt-helper.md#describe-a-song).
@@ -657,6 +672,7 @@ pub(crate) fn follow_recipes(studio: &mut Studio, before: Option<&[artlab_core::
         let guidance = q.standard.guidance.unwrap_or(artlab_pipeline::image_studio::CFG_SCALE);
         let p = &mut studio.pics;
         p.form.follow(&q);
+        p.style_form.follow(&q);
         (p.edit.steps, p.edit.guidance) = (edit_steps, guidance);
         (p.compose.steps, p.compose.guidance) = (steps, guidance);
         (studio.gen_form.steps, studio.gen_form.cfg) = (steps, guidance);
@@ -1134,6 +1150,20 @@ impl Studio {
         // One that is hidden no more, but still in the encrypted folder, comes when it is out: its files move until then.
         self.assets = all.into_iter().filter(|a| self.show_hidden || !(a.hidden || lib.encrypted(&a.id))).collect();
         self.music.voices = self.runner.list_voices(self.show_hidden);
+        self.pics.styles = self.runner.list_styles(self.show_hidden);
+        let valid_style = |id: &Option<String>| id.as_deref().is_some_and(|x| self.pics.styles.iter().any(|(s, _)| s.id == x));
+        if self.pics.form.style_id.is_some() && !valid_style(&self.pics.form.style_id) {
+            self.pics.form.style_id = None;
+        }
+        if self.pics.compose.style_id.is_some() && !valid_style(&self.pics.compose.style_id) {
+            self.pics.compose.style_id = None;
+        }
+        if self.pics.edit.style_id.is_some() && !valid_style(&self.pics.edit.style_id) {
+            self.pics.edit.style_id = None;
+        }
+        if self.gen_form.style_id.is_some() && !valid_style(&self.gen_form.style_id) {
+            self.gen_form.style_id = None;
+        }
         for name in newly {
             self.toast(format!("\"{name}\" is hidden now, like all you make while hidden assets are shown."), false);
         }
@@ -1349,6 +1379,7 @@ pub fn pump_events(mut studio: ResMut<Studio>, mut viewer: ResMut<ViewerState>) 
     let mut status_changed = false;
     for e in events {
         let quiet = crate::image_studio::extract_event(&mut studio, &e)
+            || crate::image_studio::style_event(&mut studio, &e)
             || crate::music_studio::separate_event(&mut studio, &e)
             || crate::music_studio::voice_event(&mut studio, &e);
         let entry = studio.tasks.entry(e.task).or_insert_with(|| TaskView {
@@ -1415,7 +1446,7 @@ pub fn pump_events(mut studio: ResMut<Studio>, mut viewer: ResMut<ViewerState>) 
                     studio.toast(format!("New move ready: {id}. Make the moves to put it on the character."), false);
                 }
             }
-            EventKind::VoiceMade(_) => {
+            EventKind::VoiceMade(_) | EventKind::StyleMade(_) => {
                 assets_changed = true;
             }
             EventKind::Finished => {

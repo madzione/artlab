@@ -21,6 +21,7 @@ use super::extract::{ExtractJob, FindJob, Look};
 use super::image_studio::{self, ImageJob, ImageTool, Transparency};
 use super::music::MusicJob;
 use super::separate::SeparateJob;
+use super::styles::{DEFAULT_REF_SIZE, StyleAddRefJob, StyleCreateJob};
 use super::video::{VideoJob, VideoTool};
 use super::voice::{VoiceConvertJob, VoiceDesignJob};
 use super::words::{WordsJob, WordsTask};
@@ -156,10 +157,10 @@ pub fn image(s: &Settings, r: &Resolved, job: &ImageJob) -> Work {
         height,
         batch: if job.tool == ImageTool::Generate { job.batch.clamp(1, 8) } else { 1 },
         refs: match job.tool {
-            ImageTool::Generate => u32::from(job.sketch.is_some()),
+            ImageTool::Generate => u32::from(job.sketch.is_some()) + job.style_refs.len() as u32,
             ImageTool::Redraw => 0,
-            ImageTool::Edit => 1 + job.references.len() as u32,
-            ImageTool::Compose => job.references.len() as u32,
+            ImageTool::Edit => 1 + job.references.len() as u32 + job.style_refs.len() as u32,
+            ImageTool::Compose => job.references.len() as u32 + job.style_refs.len() as u32,
             _ => 1,
         },
         loras: job.loras.len() + usize::from(job.turbo && matches!(recipe.fast.way, Some(FastWay::Lora { .. }))),
@@ -168,6 +169,57 @@ pub fn image(s: &Settings, r: &Resolved, job: &ImageJob) -> Work {
             Transparency::None => "None".into(),
             t => format!("{t:?}"),
         },
+    }
+    .work()
+}
+
+/// Art style reference image generation (1..=4 reference images drawn with Qwen-Image 2.1).
+pub fn style_create(s: &Settings, r: &Resolved, job: &StyleCreateJob) -> Work {
+    let count = job.subjects.len().clamp(1, artlab_core::styles::MAX_REFS) as u32;
+    style_ref_work(s, r, job.set.as_deref(), job.turbo, job.width, job.height, job.steps, job.cfg_scale, job.loras.len(), count)
+}
+
+/// Generating one additional (or replacement) art style reference image with Qwen-Image 2.1.
+pub fn style_add_ref(s: &Settings, r: &Resolved, job: &StyleAddRefJob) -> Work {
+    style_ref_work(s, r, job.set.as_deref(), job.turbo, job.width, job.height, job.steps, job.cfg_scale, job.loras.len(), 1)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn style_ref_work(
+    s: &Settings,
+    r: &Resolved,
+    set: Option<&str>,
+    turbo_on: bool,
+    width: u32,
+    height: u32,
+    steps: u32,
+    cfg_scale: f32,
+    loras: usize,
+    count: u32,
+) -> Work {
+    let r = &r.with_set(SetModel::QwenImage, set);
+    let recipe = r.recipe(SetModel::QwenImage);
+    let turbo = turbo_on && matches!(recipe.fast.way, Some(FastWay::Turbo) | None);
+    let model = if turbo { r.qwen_turbo() } else { r.qwen_image().ok().map(|q| q.diffusion) };
+    let draw = if turbo_on { &recipe.fast.draw } else { &recipe.standard };
+    let own_sigmas = draw.sigmas.as_ref().filter(|s| s.len() > 1).map(|s| s.len() as u32 - 1);
+    let steps = own_sigmas.unwrap_or(if turbo_on { draw.steps.unwrap_or(image_studio::TURBO_STEPS) } else { steps });
+    let guidance = if turbo_on { draw.guidance.unwrap_or(image_studio::TURBO_CFG) } else { cfg_scale };
+    let (w, h) = if width == 0 || height == 0 { (DEFAULT_REF_SIZE, DEFAULT_REF_SIZE) } else { (width, height) };
+    let (w, h) = image_studio::fit_pixels(w, h);
+    ImageFacts {
+        tool: "style-ref",
+        engine: engine(s, &r.sd_server),
+        model: model.as_deref().map(name).unwrap_or_default(),
+        steps,
+        guided: guidance > 1.0,
+        width: w,
+        height: h,
+        batch: count.max(1),
+        refs: 0,
+        loras: loras + usize::from(turbo_on && matches!(recipe.fast.way, Some(FastWay::Lora { .. }))),
+        strength: None,
+        transparent: "None".into(),
     }
     .work()
 }
@@ -352,7 +404,7 @@ pub fn voice_convert(s: &Settings, r: &Resolved, job: &VoiceConvertJob) -> Work 
 pub fn words(s: &Settings, r: &Resolved, job: &WordsJob) -> Work {
     let guess = match job.task {
         WordsTask::MusicWords | WordsTask::DescribeSong | WordsTask::Blend | WordsTask::Cover | WordsTask::TrackList => 10.0,
-        WordsTask::Improve | WordsTask::Describe | WordsTask::DescribeVideo | WordsTask::Change(_) => 15.0,
+        WordsTask::Improve | WordsTask::Describe | WordsTask::DescribeStyle | WordsTask::DescribeVideo | WordsTask::Change(_) => 15.0,
         WordsTask::ChangeSeen(_) => 15.0,
         WordsTask::Lyrics | WordsTask::ShortenLyrics | WordsTask::ExtendLyrics | WordsTask::VideoWords => 20.0,
         WordsTask::ImproveEdit | WordsTask::VideoEditWords => 25.0,
@@ -770,10 +822,22 @@ mod tests {
             super::super::extract::Thing { name: secret.into(), mask: secret.into(), small: secret.into(), score: 1.0, area: [0; 4] };
         let fnd = FindJob { source: secret.into(), look: Look::Words(vec![secret.into()]) };
         let ext = ExtractJob { source: secret.into(), things: vec![thing], complete: true, seed: Some(987_654_321), ..Default::default() };
+        let sc = StyleCreateJob {
+            name: secret.into(),
+            description: secret.into(),
+            negative: secret.into(),
+            notes: secret.into(),
+            subjects: vec![secret.into(), secret.into()],
+            seed: Some(987_654_321),
+            ..Default::default()
+        };
+        let sa = StyleAddRefJob { style_id: secret.into(), subject: secret.into(), seed: Some(987_654_321), ..Default::default() };
         let mut all = vec![
             find(&s, &r, &fnd),
             extract(&s, &r, &ext),
             image(&s, &r, &img),
+            style_create(&s, &r, &sc),
+            style_add_ref(&s, &r, &sa),
             video(&s, &r, &vid, None),
             music(&s, &r, &mus),
             separate(&s, &r, &sep),

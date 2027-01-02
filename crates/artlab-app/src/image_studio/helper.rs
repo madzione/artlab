@@ -36,6 +36,8 @@ fn words(studio: &Studio, target: HelperFor) -> String {
         HelperFor::Cover => studio.music.records.cover.shows.clone(),
         HelperFor::Blend => studio.music.form.blend.clone(),
         HelperFor::TrackList => String::new(),
+        HelperFor::StyleCreateDesc => studio.pics.style_form.description.clone(),
+        HelperFor::StyleImportDesc => studio.pics.style_form.import_description.clone(),
     }
 }
 
@@ -54,6 +56,8 @@ fn set_words(studio: &mut Studio, target: HelperFor, text: String) {
         HelperFor::Cover => studio.music.records.cover.shows = text,
         HelperFor::Blend => studio.music.form.blend = text,
         HelperFor::TrackList => {}
+        HelperFor::StyleCreateDesc => studio.pics.style_form.description = text,
+        HelperFor::StyleImportDesc => studio.pics.style_form.import_description = text,
     }
 }
 
@@ -62,10 +66,15 @@ pub(crate) fn helper_ready(studio: &Studio) -> bool {
     studio.set_ready(artlab_core::settings::SetModel::Helper) && studio.ready(LLAMA_VULKAN.id)
 }
 
+/// Whether picture/style description can run (Gemma helper or Qwen3-VL vision encoder + llama-server).
+pub(crate) fn describer_ready(studio: &Studio) -> bool {
+    (studio.set_ready(artlab_core::settings::SetModel::Helper) || crate::ui::qwen_ready(studio)) && studio.ready(LLAMA_VULKAN.id)
+}
+
 /// The instruction Improve wording (Write lyrics) uses for `target`.
 fn wording_task(target: HelperFor) -> WordingTask {
     match target {
-        HelperFor::Generate => WordingTask::Image,
+        HelperFor::Generate | HelperFor::StyleCreateDesc | HelperFor::StyleImportDesc => WordingTask::Image,
         HelperFor::Edit | HelperFor::Inpaint | HelperFor::Compose => WordingTask::ImageEdit,
         HelperFor::MusicWords | HelperFor::ArtistStyle => WordingTask::Music,
         HelperFor::Cover => WordingTask::Cover,
@@ -80,7 +89,7 @@ fn wording_task(target: HelperFor) -> WordingTask {
 /// What kind of prompt the box for `target` holds, for Change wording.
 fn prompt_kind(target: HelperFor) -> PromptKind {
     match target {
-        HelperFor::Generate | HelperFor::Cover => PromptKind::Picture,
+        HelperFor::Generate | HelperFor::Cover | HelperFor::StyleCreateDesc | HelperFor::StyleImportDesc => PromptKind::Picture,
         HelperFor::Edit | HelperFor::Inpaint | HelperFor::Compose => PromptKind::PictureEdit,
         HelperFor::MusicWords | HelperFor::ArtistStyle | HelperFor::Blend | HelperFor::TrackList => PromptKind::MusicDescription,
         HelperFor::Lyrics => PromptKind::Lyrics,
@@ -170,8 +179,30 @@ fn job(task: WordsTask, text: String, pictures: Vec<PathBuf>) -> WordsJob {
     WordsJob { task, text, pictures, ..Default::default() }
 }
 
+/// Whether an art style is currently selected in `target`'s form (meaning Improve / Change wording should
+/// keep the prompt medium-neutral so the user can swap art styles freely without re-running the helper).
+fn has_active_style(studio: &Studio, target: HelperFor) -> bool {
+    match target {
+        HelperFor::Generate => studio.pics.form.style_id.is_some(),
+        HelperFor::Edit => studio.pics.edit.style_id.is_some(),
+        HelperFor::Compose => studio.pics.compose.style_id.is_some(),
+        _ => false,
+    }
+}
+
+/// Start Improve wording for `target` (used by both the helper row and the style picker's "Make wording style-neutral" link).
+pub(crate) fn run_improve(studio: &mut Studio, target: HelperFor) {
+    if studio.helper.as_ref().is_some_and(|h| !h.done) {
+        return studio.toast("The helper is still busy with the last one.", true);
+    }
+    if let Some(job) = improve_inputs(studio, target) {
+        start(studio, target, job);
+    }
+}
+
 /// What the helper's main link sends for `target`: the words, and the pictures or the song they are about.
 fn improve_inputs(studio: &mut Studio, target: HelperFor) -> Option<WordsJob> {
+    let style_neutral = has_active_style(studio, target);
     match target {
         HelperFor::Generate => {
             let f = &studio.pics.form;
@@ -182,7 +213,7 @@ fn improve_inputs(studio: &mut Studio, target: HelperFor) -> Option<WordsJob> {
             } else {
                 vec![]
             };
-            Some(job(WordsTask::Improve, f.prompt.trim().to_string(), pictures))
+            Some(WordsJob { style_neutral, ..job(WordsTask::Improve, f.prompt.trim().to_string(), pictures) })
         }
         HelperFor::Edit => {
             let e = &studio.pics.edit;
@@ -204,7 +235,7 @@ fn improve_inputs(studio: &mut Studio, target: HelperFor) -> Option<WordsJob> {
                 }
             }
             let pictures = std::iter::once(first).chain(e.borrow.iter().cloned()).collect();
-            Some(job(WordsTask::ImproveEdit, e.sentence.trim().to_string(), pictures))
+            Some(WordsJob { style_neutral, ..job(WordsTask::ImproveEdit, e.sentence.trim().to_string(), pictures) })
         }
         HelperFor::Inpaint => {
             let f = &studio.pics.inpaint;
@@ -239,7 +270,7 @@ fn improve_inputs(studio: &mut Studio, target: HelperFor) -> Option<WordsJob> {
                 return None;
             }
             let text = f.sent().replace(super::compose::KEEP_FACES, "").trim().to_string();
-            Some(job(WordsTask::ImproveEdit, text, f.pictures.iter().map(|(p, _)| p.clone()).collect()))
+            Some(WordsJob { style_neutral, ..job(WordsTask::ImproveEdit, text, f.pictures.iter().map(|(p, _)| p.clone()).collect()) })
         }
         HelperFor::MusicWords | HelperFor::Lyrics => {
             // On a record, the lyrics are for the song with its artist style, and the words only for what is its own.
@@ -312,6 +343,7 @@ fn improve_inputs(studio: &mut Studio, target: HelperFor) -> Option<WordsJob> {
             let text = words::video_words_ask(&f.words, secs, f.silent, &lines, &f.sound, &f.music, &refs, frames);
             Some(WordsJob { task: WordsTask::VideoWords, text, pictures, ..Default::default() })
         }
+        HelperFor::StyleCreateDesc | HelperFor::StyleImportDesc => None,
     }
 }
 
@@ -417,8 +449,15 @@ pub(crate) fn row(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Context, t
                 _ => "Write a few words first: the helper turns them into the long description Qwen-Image 2.1 likes",
             }
         } else {
+            let neutral = has_active_style(studio, target);
             let text = match target {
+                HelperFor::Generate if neutral => {
+                    "Writes your words out as a style-neutral scene description (no camera or medium words, so you can swap art styles freely) and picks a shape"
+                }
                 HelperFor::Generate => "Writes your words out as a full description and picks a shape",
+                HelperFor::Edit | HelperFor::Compose if neutral => {
+                    "Reads the pictures and spells the change out without locking in a conflicting medium"
+                }
                 HelperFor::Edit | HelperFor::Compose => "Reads the pictures and spells the change out",
                 HelperFor::Inpaint => "Reads the picture (with the painted area greyed out) and spells out what goes there",
                 HelperFor::MusicWords if crate::music_studio::song_style(studio).is_some() => {
@@ -431,7 +470,7 @@ pub(crate) fn row(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Context, t
                 HelperFor::Cover => {
                     "Reads the title, the artist style and the songs, and writes one strong picture for the cover. Words you wrote here are kept as your wish"
                 }
-                HelperFor::Blend | HelperFor::TrackList => "",
+                HelperFor::Blend | HelperFor::TrackList | HelperFor::StyleCreateDesc | HelperFor::StyleImportDesc => "",
                 HelperFor::VideoWords => {
                     "Writes MiniMax H3's own form: shot by shot with times, camera and light, the spoken lines in place, the sounds and the music; it looks at the start/end or reference pictures picked"
                 }
@@ -671,6 +710,7 @@ fn task_of(target: HelperFor) -> WordsTask {
         HelperFor::Lyrics => WordsTask::Lyrics,
         HelperFor::VideoWords | HelperFor::VideoNext => WordsTask::VideoWords,
         HelperFor::VideoEdit => WordsTask::VideoEditWords,
+        HelperFor::StyleCreateDesc | HelperFor::StyleImportDesc => WordsTask::DescribeStyle,
     }
 }
 
@@ -685,7 +725,9 @@ fn result(studio: &Studio, target: HelperFor) -> Option<(String, Made)> {
     let (step, (a, file)) = match target {
         HelperFor::Cover => (Step::Picture, crate::music_studio::cover_shown(studio).map(|(a, i, f)| (a, Some((i, f))))?),
         // No one song is the artist's.
-        HelperFor::ArtistStyle | HelperFor::Blend | HelperFor::TrackList => return None,
+        HelperFor::ArtistStyle | HelperFor::Blend | HelperFor::TrackList | HelperFor::StyleCreateDesc | HelperFor::StyleImportDesc => {
+            return None;
+        }
         HelperFor::Generate | HelperFor::Edit | HelperFor::Inpaint | HelperFor::Compose => (Step::Picture, super::shown(studio)?),
         HelperFor::MusicWords | HelperFor::Lyrics => (Step::Music, crate::music_studio::shown(studio)?),
         HelperFor::VideoWords | HelperFor::VideoNext | HelperFor::VideoEdit => (Step::Video, crate::video_studio::shown(studio)?),
@@ -853,11 +895,13 @@ fn change_link(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Context, targ
         });
     });
     if let Some(made) = go {
+        let style_neutral = has_active_style(studio, target);
         let job = WordsJob {
             task: if made.is_some() { WordsTask::ChangeSeen(kind) } else { WordsTask::Change(kind) },
             text: words(studio, target),
             change: studio.change_ask.trim().to_string(),
             made,
+            style_neutral,
             ..Default::default()
         };
         start(studio, target, job);

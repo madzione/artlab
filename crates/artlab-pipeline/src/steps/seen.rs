@@ -350,7 +350,10 @@ pub(super) async fn run(
         if let Some(s) = &sound {
             shown.said = Some(words::listen(&session, s, on, cancel).await?.unwrap_or_default());
         }
-        let system = job.instruction.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| CHANGE_SEEN.into());
+        let mut system = job.instruction.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| CHANGE_SEEN.into());
+        if job.style_neutral {
+            system.push_str(words::STYLE_NEUTRAL);
+        }
         let text = ask(kind, &job.change, &job.text, made, &shown);
         let ask = Ask { system, text, pictures, max_tokens: 4_000, temperature: 0.4, top_k: TOP_K, ..Default::default() };
         session.ask(&ask, on, cancel).await

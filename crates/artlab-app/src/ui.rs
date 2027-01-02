@@ -79,6 +79,7 @@ pub fn ui(
     if studio.mode == Mode::Image {
         camera.is_active = false;
         crate::image_studio::show(&mut root, studio, viewer, &ctx);
+        crate::image_studio::style_picker_window(&ctx, studio);
         crate::setup::window(&ctx, studio);
         delete_window(&ctx, studio, viewer);
         crate::merge_split::window(&ctx, studio);
@@ -118,6 +119,7 @@ pub fn ui(
         crate::ws::viewer_overlays(&ctx, studio, viewer, central);
         viewer_message(&ctx, central, viewer);
     }
+    crate::image_studio::style_picker_window(&ctx, studio);
     crate::setup::window(&ctx, studio);
     delete_window(&ctx, studio, viewer);
     crate::merge_split::window(&ctx, studio);
@@ -578,9 +580,12 @@ pub(crate) fn pick_file(studio: &mut Studio, purpose: FilePurpose) {
             | FilePurpose::LoadSketch
             | FilePurpose::ComposePicture
             | FilePurpose::DescribePicture
+            | FilePurpose::DescribeStyle(_)
             | FilePurpose::RecordCover(_) => pictures().pick_file().into_iter().collect(),
             FilePurpose::LoadMask => rfd::FileDialog::new().add_filter("Mask (PNG)", &["png"]).pick_file().into_iter().collect(),
-            FilePurpose::ImportPictures => pictures().pick_files().unwrap_or_default(),
+            FilePurpose::ImportPictures | FilePurpose::StyleRef | FilePurpose::AddStyleRef(_) => {
+                pictures().pick_files().unwrap_or_default()
+            }
             FilePurpose::VideoMedia(slot) => {
                 use crate::video_studio::Slot;
                 let d = rfd::FileDialog::new();
@@ -738,9 +743,12 @@ fn poll_file_pick(studio: &mut Studio, viewer: &mut ViewerState) {
                 purpose,
                 FilePurpose::LoadMask
                     | FilePurpose::LoadSketch
+                    | FilePurpose::StyleRef
+                    | FilePurpose::AddStyleRef(_)
                     | FilePurpose::ComposePicture
                     | FilePurpose::ImportPictures
                     | FilePurpose::DescribePicture
+                    | FilePurpose::DescribeStyle(_)
                     | FilePurpose::SavePictures(_)
             ) {
                 crate::image_studio::files_picked(studio, &purpose, files);
@@ -759,9 +767,12 @@ fn poll_file_pick(studio: &mut Studio, viewer: &mut ViewerState) {
                 },
                 FilePurpose::LoadMask
                 | FilePurpose::LoadSketch
+                | FilePurpose::StyleRef
+                | FilePurpose::AddStyleRef(_)
                 | FilePurpose::ComposePicture
                 | FilePurpose::ImportPictures
                 | FilePurpose::DescribePicture
+                | FilePurpose::DescribeStyle(_)
                 | FilePurpose::SavePictures(_) => {}
                 FilePurpose::VideoMedia(_)
                 | FilePurpose::ImportVideos

@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use artlab_core::Asset;
 use artlab_geo::marks::{self, Mark, MarkColour, Shape};
-use artlab_pipeline::{ImageJob, ImageTool, Transparency, image_studio};
+use artlab_pipeline::{ImageJob, ImageTool, StyleFollow, Transparency, image_studio};
 use bevy_egui::egui;
 use egui::{Color32, Pos2, RichText, Sense, Stroke, pos2, vec2};
 
@@ -57,6 +57,9 @@ pub struct EditForm {
     pub loras: Vec<(String, f32)>,
     /// Pictures 2, 3 … the sentence may borrow from.
     pub borrow: Vec<PathBuf>,
+    /// Optional saved art style to apply during the edit.
+    pub style_id: Option<String>,
+    pub style_follow: StyleFollow,
     pub compare: Compare,
     last_shown: Option<PathBuf>,
     /// Start-up hook for screenshots and checks: a sentence and marks put on the first source, and
@@ -86,6 +89,8 @@ impl Default for EditForm {
             guidance: image_studio::CFG_SCALE,
             loras: Vec::new(),
             borrow: Vec::new(),
+            style_id: None,
+            style_follow: StyleFollow::Balanced,
             compare: Compare::Before,
             last_shown: None,
             demo: None,
@@ -106,6 +111,7 @@ impl EditForm {
         if what.inputs() {
             self.sentence.clear();
             self.negative = None;
+            self.style_id = None;
             if let Some(src) = self.source.take() {
                 self.pin(src);
             }
@@ -121,6 +127,7 @@ impl EditForm {
                 drawing: old.drawing,
                 typing: old.typing,
                 borrow: old.borrow,
+                style_id: old.style_id,
                 compare: old.compare,
                 last_shown: old.last_shown,
                 ..fresh
@@ -264,12 +271,19 @@ fn form(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Context) {
     }
     ui.add_space(6.0);
     theme::section(ui, "What should change?");
-    theme::words_box(ui, words_id(), &mut studio.pics.edit.sentence, "e.g. make the inside of the ear in the red circle light blue", 3);
+    let hint = if studio.pics.edit.style_id.is_some() {
+        "Optional with an art style: leave empty to restyle the picture, or describe extra changes"
+    } else {
+        "e.g. make the inside of the ear in the red circle light blue"
+    };
+    theme::words_box(ui, words_id(), &mut studio.pics.edit.sentence, hint, 3);
     picture_chips(ui, &mut studio.pics.edit);
     super::helper::row(ui, studio, ctx, crate::state::HelperFor::Edit);
     let e = &mut studio.pics.edit;
     let live = e.negative_pass();
     super::leave_out(ui, &mut e.negative, live);
+    super::style_picker::section(ui, studio, ctx, super::style_picker::StyleTarget::ImageEdit);
+    let e = &mut studio.pics.edit;
     ui.add_space(4.0);
     theme::section(ui, "Ideas");
     ui.horizontal_wrapped(|ui| {
@@ -441,7 +455,18 @@ fn image_studio_max_borrow() -> usize {
 }
 
 /// One try as a job, with the marks as a picture (none only to ask for its time).
-fn job(e: &EditForm, marks: Option<PathBuf>, seed: u64) -> ImageJob {
+fn job(studio: &Studio, marks: Option<PathBuf>, seed: u64) -> ImageJob {
+    let e = &studio.pics.edit;
+    let style = super::style_picker::resolve_fields(studio, e.style_id.as_deref());
+    job_with_style(e, style, marks, seed)
+}
+
+fn job_with_style(
+    e: &EditForm,
+    (style_id, style_name, style_description, style_negative, style_refs): (Option<String>, String, String, String, Vec<PathBuf>),
+    marks: Option<PathBuf>,
+    seed: u64,
+) -> ImageJob {
     ImageJob {
         tool: ImageTool::Edit,
         prompt: e.sentence.trim().to_string(),
@@ -456,6 +481,12 @@ fn job(e: &EditForm, marks: Option<PathBuf>, seed: u64) -> ImageJob {
         mark_names: marks::names(&e.marks),
         keep_outside: e.only_marked,
         references: e.borrow.clone(),
+        style_id,
+        style_name,
+        style_description,
+        style_negative,
+        style_refs,
+        style_follow: e.style_follow,
         loras: super::generate::picked_loras(&e.loras),
         ..Default::default()
     }
@@ -469,10 +500,14 @@ fn footer(ui: &mut egui::Ui, studio: &mut Studio) {
         _ => format!("{seeds} · keeps the original · each try becomes a new version"),
     };
     crate::ws::footer_note(ui, &note);
-    let ready = e.source.is_some() && !e.sentence.trim().is_empty() && crate::ui::qwen_ready(studio);
+    let ready = e.source.is_some() && (!e.sentence.trim().is_empty() || e.style_id.is_some()) && crate::ui::qwen_ready(studio);
     let label = format!("Edit · {} tr{}", e.tries, if e.tries == 1 { "y" } else { "ies" });
-    let r = crate::ui::run_button(ui, &label, studio.runner.estimate_image(&job(e, None, 0)).times(e.tries), ready);
-    let r = if e.sentence.trim().is_empty() { r.on_hover_text("Say what should change first.") } else { r };
+    let r = crate::ui::run_button(ui, &label, studio.runner.estimate_image(&job(studio, None, 0)).times(e.tries), ready);
+    let r = if e.sentence.trim().is_empty() && e.style_id.is_none() {
+        r.on_hover_text("Say what should change (or pick an art style) first.")
+    } else {
+        r
+    };
     if r.clicked() {
         run(studio, None);
     }
@@ -482,8 +517,8 @@ fn footer(ui: &mut egui::Ui, studio: &mut Studio) {
 pub(super) fn run(studio: &mut Studio, one: Option<()>) {
     let e = &studio.pics.edit;
     let Some(src) = e.source.clone() else { return };
-    if e.sentence.trim().is_empty() {
-        studio.toast("Say what should change first.", true);
+    if e.sentence.trim().is_empty() && e.style_id.is_none() {
+        studio.toast("Say what should change (or pick an art style) first.", true);
         return;
     }
     let more = one.is_some();
@@ -509,7 +544,7 @@ pub(super) fn run(studio: &mut Studio, one: Option<()>) {
     let e = &studio.pics.edit;
     let seeds = super::run_seeds(e.tries, e.fixed_seed, e.seed, more, random_seed());
     let tries = seeds.len() as u64;
-    let jobs = seeds.into_iter().map(|s| job(e, marks_png.clone(), s)).collect();
+    let jobs = seeds.into_iter().map(|s| job(studio, marks_png.clone(), s)).collect();
     if let Some(id) = super::queue(studio, src.into.clone(), jobs) {
         if !more && studio.pics.edit.fixed_seed {
             studio.pics.edit.seed += tries;
@@ -804,7 +839,7 @@ mod tests {
         };
         for fast in [false, true] {
             e.fast = fast;
-            let j = job(&e, None, 1);
+            let j = job_with_style(&e, (None, String::new(), String::new(), String::new(), Vec::new()), None, 1);
             assert_eq!(j.loras.iter().map(|l| (l.path.as_str(), l.multiplier)).collect::<Vec<_>>(), [("ink.safetensors", 0.75)]);
         }
         assert_eq!(super::super::run_seeds(3, e.fixed_seed, e.seed, false, 999), vec![777, 778, 779]);

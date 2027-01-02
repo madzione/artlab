@@ -273,6 +273,12 @@ pub enum Command {
         /// Generate, with --sketch: how closely to follow the sketch (default: balanced).
         #[arg(long, value_enum, default_value_t = SketchFollowArg::Balanced)]
         sketch_follow: SketchFollowArg,
+        /// Generate, compose, edit: apply a saved or bundled starter art style (id or exact name; see `artlab style list`).
+        #[arg(long)]
+        style: Option<String>,
+        /// Generate, compose, edit, with --style: how strongly to follow the art style (default: balanced).
+        #[arg(long, value_enum, default_value_t = StyleFollowArg::Balanced)]
+        style_follow: StyleFollowArg,
         /// Edit, inpaint, extend: the picture to work on (a file, or an asset: its current picture).
         #[arg(long)]
         source: Option<String>,
@@ -356,6 +362,12 @@ pub enum Command {
         #[arg(long)]
         wording: Option<String>,
     },
+    /// Reusable art styles for Image › Generate (docs/image-studio.md#art-styles): generate reference images with
+    /// Qwen-Image 2.1 or import existing pictures, then generate new pictures in that style (`image generate --style`).
+    Style {
+        #[command(subcommand)]
+        cmd: crate::style_cli::StyleCmd,
+    },
     /// The Music studio (docs/music-studio.md): music from words with ACE Music V1 Flash (run by audio.cpp), and finishing it
     /// (trim, seamless loop, fades, loudness). Music by ACE Music, https://acemusic.ai.
     Music {
@@ -414,6 +426,12 @@ pub enum Command {
         /// The model that draws the picture (default: the saved setting, `artlab settings --picture-model`).
         #[arg(long, value_enum)]
         picture_model: Option<ImageModelArg>,
+        /// Apply a saved or bundled starter art style when drawing the picture (id or exact name; `artlab style list`).
+        #[arg(long)]
+        style: Option<String>,
+        /// With --style: how strongly to follow the art style (default: balanced).
+        #[arg(long, value_enum, default_value_t = StyleFollowArg::Balanced)]
+        style_follow: StyleFollowArg,
     },
     /// Repaint part of a picture: white in the mask is redrawn as the instruction says (a new version).
     Brush {
@@ -1385,6 +1403,23 @@ impl From<SketchFollowArg> for artlab_pipeline::SketchFollow {
     }
 }
 
+#[derive(ValueEnum, Clone, Copy, Debug)]
+pub enum StyleFollowArg {
+    Subtle,
+    Balanced,
+    Strong,
+}
+
+impl From<StyleFollowArg> for artlab_pipeline::StyleFollow {
+    fn from(f: StyleFollowArg) -> Self {
+        match f {
+            StyleFollowArg::Subtle => Self::Subtle,
+            StyleFollowArg::Balanced => Self::Balanced,
+            StyleFollowArg::Strong => Self::Strong,
+        }
+    }
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 pub enum KindArg {
     Prop,
@@ -1674,7 +1709,12 @@ fn follow_with(rx: &mpsc::Receiver<Event>, task: TaskId, made: &mut dyn FnMut(&s
                 return false;
             }
             EventKind::MoveMade(id) => eprintln!("✔ new move {id}"),
-            EventKind::Queued | EventKind::Preview { .. } | EventKind::Words(_) | EventKind::Found(_) | EventKind::VoiceMade(_) => {}
+            EventKind::Queued
+            | EventKind::Preview { .. }
+            | EventKind::Words(_)
+            | EventKind::Found(_)
+            | EventKind::VoiceMade(_)
+            | EventKind::StyleMade(_) => {}
         }
     }
     false
@@ -1771,8 +1811,36 @@ fn run_command(cmd: Command, hidden: bool, runner: &Runner, rx: &mpsc::Receiver<
             let id = runner.install(&component);
             ensure!(follow(rx, id), "install failed");
         }
-        Command::Create { description, want, picture, stop_after, seed, raw_prompt, front_back, res, picture_model } => {
+        Command::Create {
+            description,
+            want,
+            picture,
+            stop_after,
+            seed,
+            raw_prompt,
+            front_back,
+            res,
+            picture_model,
+            style,
+            style_follow,
+        } => {
             let have = if picture.is_some() { Have::Picture } else { Have::Idea };
+            let picture_tweaks = match style.as_deref() {
+                Some(q) => {
+                    let lib = runner.library();
+                    let (s, paths) = artlab_core::styles::resolve(&lib, q, hidden)?;
+                    Some(artlab_pipeline::PictureTweaks {
+                        style_id: Some(s.id),
+                        style_name: s.name,
+                        style_description: s.description,
+                        style_negative: s.negative,
+                        style_refs: paths,
+                        style_follow: style_follow.into(),
+                        ..Default::default()
+                    })
+                }
+                None => None,
+            };
             let (asset, task) = runner.create(
                 have,
                 want.into(),
@@ -1782,7 +1850,7 @@ fn run_command(cmd: Command, hidden: bool, runner: &Runner, rx: &mpsc::Receiver<
                 stop_after.map(Into::into),
                 seed,
                 front_back,
-                RunOptions { res, picture_model: picture_model.map(Into::into), ..Default::default() },
+                RunOptions { res, picture_model: picture_model.map(Into::into), picture: picture_tweaks, ..Default::default() },
             )?;
             println!("asset {}", asset.id);
             println!("folder {}", runner.library().dir(&asset.id).display());
@@ -2076,12 +2144,15 @@ fn run_command(cmd: Command, hidden: bool, runner: &Runner, rx: &mpsc::Receiver<
         Command::Record { cmd } => crate::record_cli::run(runner, rx, cmd, hidden)?,
         Command::Video { cmd } => video(runner, rx, cmd)?,
         Command::Film { cmd } => crate::film_cli::run(runner, rx, cmd, hidden)?,
+        Command::Style { cmd } => crate::style_cli::run(cmd, runner, rx, hidden)?,
         Command::Image {
             tool,
             prompt,
             into,
             sketch,
             sketch_follow,
+            style,
+            style_follow,
             source,
             marks,
             mask,
@@ -2134,7 +2205,13 @@ fn run_command(cmd: Command, hidden: bool, runner: &Runner, rx: &mpsc::Receiver<
                     _ if pictures.is_empty() => (WordsTask::Improve, vec![]),
                     _ => (WordsTask::ImproveEdit, pictures.iter().map(|p| picture(p)).collect::<Result<Vec<_>>>()?),
                 };
-                let w = ask_helper(runner, rx, WordsJob { task, text: prompt, pictures: pics, ..Default::default() }, wording.as_deref())?;
+                let style_neutral = matches!(tool, ImageToolArg::Words) && style.is_some();
+                let w = ask_helper(
+                    runner,
+                    rx,
+                    WordsJob { task, text: prompt, pictures: pics, style_neutral, ..Default::default() },
+                    wording.as_deref(),
+                )?;
                 println!("{}", w.text);
                 if let Some(r) = &w.ratio {
                     eprintln!("shape: {r}");
@@ -2234,6 +2311,13 @@ fn run_command(cmd: Command, hidden: bool, runner: &Runner, rx: &mpsc::Receiver<
                 })
                 .collect::<Result<Vec<_>>>()?;
             let edits = matches!(tool, ImageTool::Edit | ImageTool::Inpaint | ImageTool::Extend);
+            let (style_id, style_name, style_description, style_negative, style_refs) = match style.as_deref() {
+                Some(q) => {
+                    let (s, paths) = artlab_core::styles::resolve(&lib, q, hidden)?;
+                    (Some(s.id), s.name, s.description, s.negative, paths)
+                }
+                None => (None, String::new(), String::new(), String::new(), Vec::new()),
+            };
             let job = ImageJob {
                 tool,
                 prompt,
@@ -2255,6 +2339,12 @@ fn run_command(cmd: Command, hidden: bool, runner: &Runner, rx: &mpsc::Receiver<
                 },
                 sketch: sketch.as_deref().map(picture).transpose()?,
                 sketch_follow: sketch_follow.into(),
+                style_id,
+                style_name,
+                style_description,
+                style_negative,
+                style_refs,
+                style_follow: style_follow.into(),
                 source: source.as_deref().map(picture).transpose()?,
                 marks: marks.map(std::path::absolute).transpose()?,
                 mask: mask.map(std::path::absolute).transpose()?,

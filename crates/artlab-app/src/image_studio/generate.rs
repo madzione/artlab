@@ -2,7 +2,7 @@
 //! One press is one batch: one picture asset, each picture a version, seeds in a row.
 
 use artlab_core::settings::SetModel;
-use artlab_pipeline::{ImageJob, ImageTool, Lora, SketchFollow, Transparency, image_studio};
+use artlab_pipeline::{ImageJob, ImageTool, Lora, SketchFollow, StyleFollow, Transparency, image_studio};
 use bevy_egui::egui;
 use egui::RichText;
 use std::path::PathBuf;
@@ -84,6 +84,10 @@ pub struct GenerateForm {
     pub loras: Vec<(String, f32)>,
     /// Optional sketch guiding layout and shapes (drawn on the canvas or loaded from a file).
     pub sketch: super::sketch::SketchState,
+    /// Optional saved art style id applied to Generate (reference images + style traits).
+    pub style_id: Option<String>,
+    /// How strongly Generate follows the chosen art style.
+    pub style_follow: StyleFollow,
     /// The canvas's picture and version (as `PicsState::shown` names them) the form was last filled from: with New
     /// version the form follows the canvas, so picking another picture or version loads its settings.
     pub loaded: Option<(String, Option<usize>)>,
@@ -110,6 +114,8 @@ impl Default for GenerateForm {
             set_steps: (image_studio::DRAFT_STEPS, image_studio::TURBO_STEPS),
             loras: Vec::new(),
             sketch: super::sketch::SketchState::default(),
+            style_id: None,
+            style_follow: StyleFollow::Balanced,
             loaded: None,
             draft: None,
         }
@@ -150,7 +156,7 @@ impl GenerateForm {
             What::Inputs => {
                 let mut sketch = old.sketch;
                 sketch.clear_inputs();
-                Self { as_version: false, prompt: String::new(), negative: None, sketch, loaded: None, draft: None, ..old }
+                Self { as_version: false, prompt: String::new(), negative: None, sketch, style_id: None, loaded: None, draft: None, ..old }
             }
             What::Settings => {
                 let mut sketch = old.sketch;
@@ -160,6 +166,7 @@ impl GenerateForm {
                     prompt: old.prompt,
                     negative: old.negative,
                     sketch,
+                    style_id: old.style_id,
                     loaded: old.loaded,
                     draft: old.draft,
                     ..fresh
@@ -174,7 +181,7 @@ impl GenerateForm {
         if let Some(typed) = s["typed"].as_str().or(s["prompt"].as_str()) {
             self.prompt = typed.to_string();
         }
-        self.negative = s["negative_prompt"].as_str().filter(|n| !n.is_empty()).map(str::to_string);
+        self.negative = super::user_negative(s);
         if let (Some(w), Some(h)) = (s["width"].as_u64(), s["height"].as_u64()) {
             let r = w as f64 / h as f64;
             self.shape = (0..SHAPES.len())
@@ -210,6 +217,8 @@ impl GenerateForm {
         if let Some(follow) = s["sketch_follow"].as_str().and_then(SketchFollow::from_key) {
             self.sketch.follow = follow;
         }
+        self.style_id = s["style_id"].as_str().filter(|id| !id.is_empty()).map(str::to_string);
+        self.style_follow = s["style_follow"].as_str().and_then(StyleFollow::from_key).unwrap_or(StyleFollow::Balanced);
     }
 
     pub fn turbo(&self) -> bool {
@@ -272,6 +281,7 @@ fn form(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Context) {
     let (std, quick) = f.set_steps;
     let live = !f.turbo() && f.guidance > 1.0;
     super::leave_out(ui, &mut f.negative, live);
+    super::style_picker::section(ui, studio, ctx, super::style_picker::StyleTarget::ImageGenerate);
     super::sketch::section(ui, studio, ctx);
 
     let f = &mut studio.pics.form;
@@ -446,7 +456,10 @@ pub(super) fn to_version(studio: &mut Studio, same_seed: bool) {
     if !studio.pics.form.as_version {
         let made = made_with(studio).and_then(|(_, _, s)| s["typed"].as_str().or(s["prompt"].as_str()).map(str::to_string));
         let f = &mut studio.pics.form;
-        if (!f.prompt.trim().is_empty() && made.as_deref().map(str::trim) != Some(f.prompt.trim())) || f.sketch.active() {
+        if (!f.prompt.trim().is_empty() && made.as_deref().map(str::trim) != Some(f.prompt.trim()))
+            || f.sketch.active()
+            || f.style_id.is_some()
+        {
             f.draft = Some(Box::new(GenerateForm { draft: None, loaded: None, ..f.clone() }));
         }
     }
@@ -524,6 +537,11 @@ fn footer(ui: &mut egui::Ui, studio: &mut Studio) {
         None => note,
     };
     let note = if f.sketch.active() { format!("{note} · from sketch") } else { note };
+    let style_name = f.style_id.as_deref().and_then(|id| studio.pics.styles.iter().find(|(s, _)| s.id == id)).map(|(s, _)| s.name.as_str());
+    let note = match style_name {
+        Some(name) => format!("{note} · style “{}”", crate::ui::truncate(name, 20)),
+        None => note,
+    };
     crate::ws::footer_note(ui, &note);
     let ready = !f.prompt.trim().is_empty() && crate::ui::qwen_ready(studio);
     // Estimate without disk I/O: timing only needs `sketch.is_some()` when width and height are known.
@@ -541,6 +559,8 @@ fn plural(n: u32) -> &'static str {
 fn job(studio: &Studio, seed: u64, sketch: Option<PathBuf>) -> ImageJob {
     let f = &studio.pics.form;
     let (width, height) = f.size();
+    let (style_id, style_name, style_description, style_negative, style_refs) =
+        super::style_picker::resolve_fields(studio, f.style_id.as_deref());
     let mut job = ImageJob {
         tool: ImageTool::Generate,
         prompt: f.prompt.trim().to_string(),
@@ -555,6 +575,12 @@ fn job(studio: &Studio, seed: u64, sketch: Option<PathBuf>) -> ImageJob {
         transparent: f.transparent,
         sketch,
         sketch_follow: f.sketch.follow,
+        style_id,
+        style_name,
+        style_description,
+        style_negative,
+        style_refs,
+        style_follow: f.style_follow,
         loras: picked_loras(&f.loras),
         ..Default::default()
     };
@@ -627,20 +653,42 @@ mod tests {
     #[test]
     fn a_generate_record_fills_the_form() {
         let rec = serde_json::json!({
-            "tool": "generate", "prompt": "a long rewritten prompt", "typed": "a fox in snow", "negative_prompt": "blur",
+            "tool": "generate", "prompt": "a long rewritten prompt", "typed": "a fox in snow",
+            "negative_prompt": "blur, photorealistic, 3D shading", "typed_negative": "blur",
             "width": 1664, "height": 928, "steps": 40, "cfg_scale": 3.5, "seed": 77, "transparent": "CutOut",
             "loras": [{ "file": "ink.safetensors", "strength": 0.8 }], "turbo": false,
+            "style_id": "style-ukiyo", "style_follow": "strong",
         });
         let mut f = GenerateForm { batch: 3, ..Default::default() };
         f.take(&rec);
         assert_eq!(f.prompt, "a fox in snow", "the words as typed");
-        assert_eq!(f.negative.as_deref(), Some("blur"));
+        assert_eq!(f.negative.as_deref(), Some("blur"), "only user's own leave-out words, not style negatives");
+        // When user left Leave out empty, a style's merged negative_prompt must not leak into the form.
+        let style_only_neg = serde_json::json!({
+            "tool": "generate", "typed": "a fox", "negative_prompt": "3D CGI render, photorealistic skin pores, 1980s retro grain, blurry painterly mess, western cartoon",
+            "typed_negative": "", "style_id": "modern-anime",
+        });
+        f.take(&style_only_neg);
+        assert!(f.negative.is_none());
+        // Legacy record (no typed_negative) with a built-in style also strips the style's own negative suffix.
+        let legacy_styled = serde_json::json!({
+            "tool": "generate", "typed": "a fox",
+            "negative_prompt": "watermark, 3D CGI render, photorealistic skin pores, 1980s retro grain, blurry painterly mess, western cartoon",
+            "style_id": "modern-anime",
+        });
+        f.take(&legacy_styled);
+        assert_eq!(f.negative.as_deref(), Some("watermark"));
+        f.take(&rec);
         assert_eq!((SHAPES[f.shape].0, f.full), ("16:9", false));
         assert_eq!((f.quality, f.steps, f.guidance, f.seed), (Quality::Best, 40, 3.5, 77));
         assert_eq!(f.transparent, Transparency::CutOut);
         assert_eq!(f.loras, vec![("ink.safetensors".to_string(), 0.8)]);
+        assert_eq!(f.style_id.as_deref(), Some("style-ukiyo"));
+        assert_eq!(f.style_follow, StyleFollow::Strong);
         assert_eq!(f.batch, 3, "the number of pictures stays");
         f.take(&serde_json::json!({ "tool": "generate", "typed": "x", "width": 2048, "height": 2048, "turbo": true }));
         assert_eq!((f.quality, f.full, f.transparent, f.loras.len()), (Quality::Fast, true, Transparency::None, 0));
+        assert!(f.style_id.is_none());
+        assert_eq!(f.style_follow, StyleFollow::Balanced);
     }
 }

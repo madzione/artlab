@@ -1,0 +1,166 @@
+{
+  "styles": [
+    {
+      "id": "modern-anime",
+      "name": "Modern Anime",
+      "category": "Comic & Anime",
+      "description": "modern high-budget theatrical anime artwork, razor-clean fine dark linework, luminous dramatic golden rim lighting, vivid saturated highlights, layered cel and soft digital gradient shading, gleaming expressive eyes and hair highlights, crisp atmospheric light particles",
+      "negative": "3D CGI render, photorealistic skin pores, 1980s retro grain, blurry painterly mess, western cartoon",
+      "subject": "vibrant blooming cherry blossom branches against a sparkling twilight sky with drifting luminous petals, a warmly glowing red shrine lantern, and towering radiant violet-and-gold clouds",
+      "seed": 311
+    },
+    {
+      "id": "animated-3d-film",
+      "name": "3D Animated Film",
+      "category": "Retro & 3D",
+      "description": "stylized theatrical 3D animated feature film look, appealing rounded proportions and expressive glossy eyes, soft subsurface scattering, ultra-tactile stylized fur, fabric and wood shaders, warm cinematic rim lighting and shallow depth of field",
+      "negative": "2D flat drawing, anime ink outlines, uncanny valley photorealism, harsh flat lighting, low-poly",
+      "subject": "a whimsical sunlit 3D animated toy-maker's table with a chunky painted wooden sailboat, oversized glossy glass marbles, a plump terracotta pot with vibrant rounded succulents, and soft golden studio bokeh",
+      "seed": 312
+    },
+    {
+      "id": "2d-classic-animation",
+      "name": "2D Classic Animation",
+      "category": "Comic & Anime",
+      "description": "golden-age hand-drawn theatrical 2D animated feature film style, expressive fluid dark-brown ink linework, appealing rounded silhouettes, clean warm cel shading with soft theatrical rim light, lush hand-painted watercolour and gouache storybook background",
+      "negative": "3D CGI render, glossy plastic, sharp modern anime eyes, photorealistic photo, rigid vector",
+      "subject": "a hand-drawn 2D animated sunlit storybook still life of an open leather-bound fairytale book, a brass pocket watch, a ceramic pitcher of wildflowers, and a fluttering bluebird on a warm oak table",
+      "seed": 323
+    },
+    {
+      "id": "fantasy-concept-art",
+      "name": "Fantasy Concept Art",
+      "category": "Painting",
+      "description": "high-end painterly fantasy concept art illustration, expressive digital oil and textured speed-paint brushwork, dramatic volumetric god-rays and warm rim lighting, rich atmospheric depth, evocative material texture without photographic clutter",
+      "negative": "flat vector, anime outlines, cute cartoon, sterile 3D render, stock photography",
+      "subject": "an ancient moss-covered stone dragon statue cradling a glowing sapphire rune lantern inside a misty pine ravine pierced by golden sunbeams",
+      "seed": 304
+    },
+    {
+      "id": "gouache-storybook",
+      "name": "Gouache Storybook",
+      "category": "Illustration",
+      "description": "hand-painted gouache storybook illustration, visible matte dry-brush strokes, warm ochre and muted sage palette, soft diffused lighting, subtle textured watercolour paper grain, charming folk-art proportions",
+      "negative": "photorealistic, 3D render, glossy plastic, neon glow, harsh digital airbrush",
+      "subject": "a cosy stone cottage by a winding village lane with glowing amber windows and autumn trees at twilight",
+      "seed": 101
+    },
+    {
+      "id": "watercolor-wash",
+      "name": "Watercolor Wash",
+      "category": "Painting",
+      "description": "expressive loose watercolour painting with delicate ink linework, translucent layered washes, soft pigment blooms and wet-on-wet bleeding edges, luminous white cold-press paper highlights, airy atmospheric light",
+      "negative": "opaque heavy paint, 3D CGI, sharp vector edges, dark muddy shadows",
+      "subject": "a tranquil canal bridge lined with sunlit pastel townhouses and weeping willow branches reflected in water",
+      "seed": 102
+    },
+    {
+      "id": "oil-impasto",
+      "name": "Oil Impasto",
+      "category": "Painting",
+      "description": "classical alla-prima oil painting with thick impasto palette-knife brushwork, rich sculptural paint ridges, dramatic chiaroscuro lighting, deep ultramarine shadows and warm cadmium highlights on coarse woven linen canvas",
+      "negative": "flat vector art, smooth digital airbrush, cartoon outlines, 3D render",
+      "subject": "a bouquet of golden sunflowers and deep blue irises in a stoneware pitcher beside a sunlit window",
+      "seed": 103
+    },
+    {
+      "id": "cyberpunk-neon",
+      "name": "Cyberpunk Neon",
+      "category": "Photo & Film",
+      "description": "cinematic cyberpunk neon aesthetic, electric cyan and hot magenta neon glow, rain-slicked dark metallic and wet reflections, dramatic backlit rim lighting, deep midnight teal shadows, atmospheric luminous mist and subtle chromatic aberration",
+      "negative": "daylight pastel, vintage sepia, watercolour paper, flat cartoon, medieval rustic, readable text signs",
+      "subject": "a sleek futuristic rain-slicked chrome sculpture and curved glowing cyan and magenta neon light strips reflected in dark wet puddles at midnight with swirling luminous mist, no text",
+      "seed": 315
+    },
+    {
+      "id": "cinematic-35mm-film",
+      "name": "Cinematic 35mm Film",
+      "category": "Photo & Film",
+      "description": "moody anamorphic 35mm motion-picture film photography, authentic fine Kodak film grain, rich warm tungsten amber highlights balanced against deep cool teal shadows, subtle highlight halation, natural optical shallow depth of field",
+      "negative": "2D illustration, anime lines, cartoon, overly sharp HDR digital look, 3D CGI render",
+      "subject": "a close-up 35mm anamorphic motion-picture film still of a classic vintage brass cine camera lens and warm glowing tungsten filament bulb resting on weathered dark wood, luminous amber halation against cool teal bokeh lights, authentic fine Kodak 35mm film grain",
+      "seed": 336
+    },
+    {
+      "id": "ukiyo-e-woodblock",
+      "name": "Ukiyo-e Woodblock",
+      "category": "Print & Ink",
+      "description": "traditional Japanese ukiyo-e woodblock print, crisp sumi-ink keyline outlines, flat layered mineral pigments in indigo, vermilion and warm cream, subtle bokashi colour gradients, visible washi paper fibres and woodgrain texture",
+      "negative": "photorealistic, 3D shading, soft digital blur, modern lens flare",
+      "subject": "two vermilion and gold koi fish swimming among swirling indigo water ripples and blooming lotus flowers",
+      "seed": 204
+    },
+    {
+      "id": "charcoal-ink",
+      "name": "Charcoal & Ink",
+      "category": "Print & Ink",
+      "description": "expressive dip-pen ink and compressed charcoal drawing on warm cream laid paper, dynamic cross-hatching, varied organic line weight, smoky smudged midtones, dramatic high-contrast monochrome with subtle sepia ink tint",
+      "negative": "vivid colours, neon, 3D CGI, photorealistic photography, flat vector",
+      "subject": "an old gnarled oak tree standing beside a weathered stone archway on a misty hillside",
+      "seed": 105
+    },
+    {
+      "id": "retro-risograph",
+      "name": "Retro Risograph",
+      "category": "Print & Ink",
+      "description": "vintage three-colour risograph print, coarse halftone dot grain, slight ink misregistration between teal, coral red and mustard yellow layers, bold graphic shapes, matte uncoated cream paper stock",
+      "negative": "photorealistic, smooth gradients, 3D render, glossy lighting",
+      "subject": "a charming coastal greenhouse filled with potted botanicals, glass lanterns, and a perched black cat",
+      "seed": 106
+    },
+    {
+      "id": "art-nouveau-poster",
+      "name": "Art Nouveau Poster",
+      "category": "Illustration",
+      "description": "ornate Alphonse Mucha inspired Art Nouveau lithograph poster, graceful flowing ink contour lines, muted sage, gold ochre and dusty rose flat colour washes, sinuous botanical whiplash motifs, delicate decorative framing",
+      "negative": "photorealistic, 3D CGI, modern minimal vector, neon cyberpunk",
+      "subject": "an ornate botanical garden archway with blooming irises, golden crescent moon, and flowing decorative whiplash borders",
+      "seed": 107
+    },
+    {
+      "id": "cel-shaded-anime",
+      "name": "Cel-Shaded Anime",
+      "category": "Comic & Anime",
+      "description": "hand-drawn 1990s theatrical anime aesthetic, clean dark ink outlines, crisp two-tone cel shading, rich painterly colour washes, nostalgic warm golden highlights and subtle film halation",
+      "negative": "3D CGI, photorealistic skin pores, overly glossy modern 3D anime",
+      "subject": "a sunlit wooden cafe table by an open window with a steaming ceramic coffee cup, pastries, and fluttering lace curtains",
+      "seed": 208
+    },
+    {
+      "id": "noir-graphic-novel",
+      "name": "Noir Graphic Novel",
+      "category": "Comic & Anime",
+      "description": "bold European noir graphic novel artwork, heavy spotted black ink shadows, stark dramatic rim lighting, gritty dry-brush texture, muted slate and burnt amber limited palette, cinematic ink storytelling",
+      "negative": "pastel cute aesthetic, soft diffused lighting, 3D CGI, photorealistic photo",
+      "subject": "a rain-slicked cobbled city alley at midnight illuminated by a lone warm streetlamp and glowing neon doorway",
+      "seed": 109
+    },
+    {
+      "id": "isometric-pixel",
+      "name": "Isometric Pixel Art",
+      "category": "Retro & 3D",
+      "description": "crafted 16-bit isometric pixel art illustration, crisp aliased pixel clusters, disciplined limited jewel-tone palette, hand-placed dithering transitions, charming miniature proportions and clear silhouette readability",
+      "negative": "blurry anti-aliasing, smooth gradients, photorealistic textures, high-res noise",
+      "subject": "a miniature cutaway alchemist workshop tower with glowing potion shelves, rooftop telescope, and cobbled courtyard",
+      "seed": 110
+    },
+    {
+      "id": "clay-diorama",
+      "name": "Clay Diorama",
+      "category": "Retro & 3D",
+      "description": "handcrafted stop-motion polymer clay and felt miniature art, subtle thumbprint textures on sculpted surfaces, warm studio lighting with soft shallow depth of field, tactile handmade charm",
+      "negative": "flat 2D drawing, anime lines, sleek metallic CGI, harsh digital sharpness",
+      "subject": "a cluster of whimsical hand-sculpted polymer clay toadstool mushrooms, acorns, and mossy pebbles arranged on a warm clay tile",
+      "seed": 211
+    },
+    {
+      "id": "low-poly-stylized",
+      "name": "Low-Poly Stylized",
+      "category": "Retro & 3D",
+      "description": "stylized faceted low-poly 3D art render, crisp flat-shaded triangular polygons, clean geometric silhouettes, vibrant atmospheric gradient lighting, subtle ambient occlusion, modern indie game aesthetic",
+      "negative": "photorealistic textures, smooth high-poly subdivision, 2D ink outlines, noisy grain",
+      "subject": "a faceted alpine lake surrounded by crisp geometric pine trees, a wooden dock, and snow-dusted mountain peaks at golden hour",
+      "seed": 112
+    }
+  ]
+}

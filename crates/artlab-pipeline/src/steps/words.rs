@@ -27,6 +27,9 @@ pub enum WordsTask {
     ImproveEdit,
     /// A description of the one picture given.
     Describe,
+    /// Visual art style traits only (medium, brushwork, palette, linework, lighting, texture) extracted
+    /// from one reference picture, ignoring its subject (docs/image-studio.md#art-styles).
+    DescribeStyle,
     /// H3's form for a clip like the one given (`WordsJob::clip`), from its frames and what is said in it
     /// (docs/prompt-helper.md#describe-a-video).
     DescribeVideo,
@@ -96,6 +99,7 @@ impl WordsTask {
         match self {
             Self::Improve | Self::ImproveEdit | Self::MusicWords | Self::VideoWords | Self::VideoEditWords => "Improving the wording",
             Self::Describe => "Describing a picture",
+            Self::DescribeStyle => "Describing an art style",
             Self::DescribeVideo => "Describing a video",
             Self::DescribeSong => "Describing a song",
             Self::Lyrics => "Writing lyrics",
@@ -125,7 +129,7 @@ impl WordsTask {
             Self::Change(_) => WordingTask::Change,
             Self::ChangeSeen(_) => WordingTask::ChangeSeen,
             // The captioner knows one question.
-            Self::DescribeSong => return None,
+            Self::DescribeSong | Self::DescribeStyle => return None,
         })
     }
 }
@@ -192,6 +196,22 @@ impl RecordBrief {
     }
 }
 
+/// System-prompt addendum appended when an art style is active during `Improve`, `ImproveEdit`, or `Change`:
+/// keeps the rewritten prompt strictly about subject, composition, setting, colours and lighting direction so the
+/// user can switch freely between any art styles at generation time without re-running Improve wording.
+pub const STYLE_NEUTRAL: &str = "\n\n## Art Style Neutrality (MANDATORY)\n\n\
+The visual art style will be applied separately at generation time, so this prompt MUST remain completely medium-neutral:\n\
+1. Describe ONLY the scene content: subjects, poses, expressions, clothing, objects, setting, spatial layout, framing, \
+colour accents, atmosphere, and lighting direction/mood (for example \"warm lantern light from the left\", \"misty night sky\").\n\
+2. NEVER name ANY visual medium, rendering technique, or art style — do NOT write words like photograph, photorealistic, \
+realistic, hyperrealistic, candid photo, shot on, DSLR, 35mm, camera, lens, bokeh, film grain, cinematic film still, \
+3D render, CGI, digital art, illustration, painting, oil, watercolour, anime, cel-shaded, comic, sketch, ink lines, \
+brushstrokes, or canvas texture.\n\
+3. Open neutrally with the scene itself (for example \"A wide view of …\" or \"A close-up view of …\"), \
+NEVER \"A photograph of …\" or \"A realistic portrait of …\".\n\
+4. If the user's input already contains photographic, camera, or art-style/medium wording (such as from an earlier rewrite), \
+REMOVE all those medium and style terms while preserving every detail of the subject, action, setting, and composition.";
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct WordsJob {
     pub task: WordsTask,
@@ -213,6 +233,9 @@ pub struct WordsJob {
     pub record: Option<RecordBrief>,
     /// For ChangeSeen: the result, and what it was made from.
     pub made: Option<super::seen::Made>,
+    /// Keep Improve / ImproveEdit / Change output style-neutral (no medium, camera, or style wording) so an art style
+    /// selected in the studio can be freely swapped at generation time without contradicting the prompt.
+    pub style_neutral: bool,
 }
 
 /// The helper's answer.
@@ -239,6 +262,13 @@ English, 80 to 160 words: the subject and what it is doing, where things are in 
 light, the background, and the style or medium (photo, 3D render, painting, illustration) with its camera or brush. \
 Quote any text in the picture exactly. Describe only what is visible, plainly and precisely, nudity and violence \
 included, without softening or leaving anything out. No preamble, no lists, no markdown.";
+
+/// Instruction for extracting strictly the reusable visual art style from a picture (docs/image-studio.md#art-styles).
+pub const DESCRIBE_STYLE: &str = "You analyze strictly the visual art style of a picture so an image model can apply \
+that exact aesthetic to completely different subjects. Write one concise comma-separated style description in English, \
+30 to 65 words, covering ONLY the artistic medium, brushwork or ink linework, colour palette, shading and lighting \
+treatment, surface or paper grain, and rendering conventions. NEVER name any specific subject, person, animal, \
+building, landscape, or object shown in the picture. No preamble, no quotes, no lists, no markdown.";
 
 /// The instruction for describing a clip (docs/prompt-helper.md#describe-a-video).
 pub const DESCRIBE_VIDEO: &str = "You look at a video clip and write the prompt from which MiniMax H3, a model that makes video together with its \
@@ -607,7 +637,7 @@ pub(super) fn model_for(r: &Resolved, task: WordsTask) -> Result<HelperModel> {
         | WordsTask::Change(_)
         | WordsTask::ChangeSeen(_) => r.helper(None).context(NEEDS_HELPER),
         WordsTask::DescribeSong => r.captioner().context(NEEDS_CAPTIONER),
-        WordsTask::Describe => r.describer().context(
+        WordsTask::Describe | WordsTask::DescribeStyle => r.describer().context(
             "Describe a picture needs the prompt helper (Gemma 4 12B Heretic, Setup), or Qwen-Image 2.1's text encoder \
              as a GGUF (Qwen3VL-8B-Instruct….gguf + its mmproj) in the Qwen folder.",
         ),
@@ -1191,7 +1221,7 @@ pub async fn run(r: &Resolved, lib: &Library, job: &WordsJob, on: On<'_>, cancel
     let brief = job.music.clone().unwrap_or_default();
     let record = job.record.clone().unwrap_or_default();
     match job.task {
-        WordsTask::Describe => ensure!(job.pictures.len() == 1, "Pick the picture to describe."),
+        WordsTask::Describe | WordsTask::DescribeStyle => ensure!(job.pictures.len() == 1, "Pick the picture to describe."),
         WordsTask::DescribeVideo => return describe_video(r, lib, &model, job, on, cancel).await,
         WordsTask::DescribeSong => return describe_song(r, lib, &model, job, on, cancel).await,
         WordsTask::ImproveEdit => {
@@ -1233,7 +1263,7 @@ pub async fn run(r: &Resolved, lib: &Library, job: &WordsJob, on: On<'_>, cancel
     std::fs::create_dir_all(&work)?;
     let _guard = super::WorkDirGuard(work.clone());
     let pictures = job.pictures.iter().enumerate().map(|(i, p)| small_copy(p, &work, i)).collect::<Result<Vec<_>>>()?;
-    let system = match (&model.system, job.task) {
+    let mut system = match (&model.system, job.task) {
         _ if job.instruction.as_deref().is_some_and(|t| !t.trim().is_empty()) => job.instruction.clone().unwrap_or_default(),
         (_, WordsTask::Change(_)) => CHANGE.to_string(),
         (Some(p), task) => {
@@ -1247,11 +1277,16 @@ pub async fn run(r: &Resolved, lib: &Library, job: &WordsJob, on: On<'_>, cancel
         (None, WordsTask::VideoWords) => VIDEO_WORDS.to_string(),
         (None, WordsTask::VideoEditWords) => VIDEO_EDIT_WORDS.to_string(),
         (None, WordsTask::Lyrics | WordsTask::ShortenLyrics | WordsTask::ExtendLyrics) => LYRICS.to_string(),
+        (None, WordsTask::DescribeStyle) => DESCRIBE_STYLE.to_string(),
         (None, _) => DESCRIBE.to_string(),
     };
+    if job.style_neutral && matches!(job.task, WordsTask::Improve | WordsTask::ImproveEdit | WordsTask::Change(_)) {
+        system.push_str(STYLE_NEUTRAL);
+    }
     let (text, max_tokens, temperature) = match job.task {
         WordsTask::Improve | WordsTask::ImproveEdit => (job.text.trim().to_string(), 3_000, 1.0),
         WordsTask::Describe => ("Describe this picture.".to_string(), 600, 0.4),
+        WordsTask::DescribeStyle => ("Describe only the visual art style of this picture, ignoring its subject.".to_string(), 260, 0.35),
         WordsTask::DescribeVideo | WordsTask::DescribeSong | WordsTask::ChangeSeen(_) => unreachable!("answered above"),
         WordsTask::MusicWords => (music_words_ask(&job.text, &brief), 600, 1.0),
         WordsTask::Blend => (blend_ask(&job.text, &record, &brief), 600, 0.7),
@@ -1362,6 +1397,13 @@ mod tests {
         let s = fit_ask("folk", &b, true);
         assert!(s.contains("too long") && s.contains("about 2 sung lines") && s.contains("(they have 4)") && s.contains("Over the hills"));
         assert!(fit_ask("folk", &b, false).contains("about 6 sung lines"));
+    }
+
+    #[test]
+    fn style_neutral_addendum_forbids_medium_and_strips_old_style_terms() {
+        assert!(STYLE_NEUTRAL.contains("completely medium-neutral"));
+        assert!(STYLE_NEUTRAL.contains("photorealistic"));
+        assert!(STYLE_NEUTRAL.contains("REMOVE all those medium and style terms"));
     }
 
     #[test]

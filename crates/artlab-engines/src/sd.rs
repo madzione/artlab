@@ -45,6 +45,10 @@ pub struct PictureRequest {
     /// A picture the engine reads (edit mode). FLUX.2 klein reads it by itself, no vision projector;
     /// Qwen-Image 2.1 reads it through Qwen3-VL's vision projector.
     pub reference: Option<PathBuf>,
+    /// Additional reference pictures (e.g. art style references for Qwen-Image 2.1).
+    pub extra_references: Vec<PathBuf>,
+    /// Per-reference pixel budget passed to `--ref-image-pixels` when > 0.
+    pub ref_image_pixels: u32,
     pub model: PictureModel,
 }
 
@@ -83,7 +87,7 @@ pub fn picture_command(r: &Resolved, req: &PictureRequest) -> Invocation {
             .arg(r.flux("Qwen3-4B-Q8_0.gguf")),
         PictureModel::QwenImage21(q) => {
             let inv = inv.arg("--diffusion-model").arg(&q.diffusion).arg("--vae").arg(&q.vae).arg("--llm").arg(&q.llm);
-            if req.reference.is_some() { inv.arg("--llm_vision").arg(&q.vision) } else { inv }
+            if req.reference.is_some() || !req.extra_references.is_empty() { inv.arg("--llm_vision").arg(&q.vision) } else { inv }
         }
     }
     .arg("-p")
@@ -120,6 +124,12 @@ pub fn picture_command(r: &Resolved, req: &PictureRequest) -> Invocation {
     }
     if let Some(r) = &req.reference {
         inv = inv.arg("-r").arg(r);
+    }
+    for r in &req.extra_references {
+        inv = inv.arg("-r").arg(r);
+    }
+    if req.ref_image_pixels > 0 && (req.reference.is_some() || !req.extra_references.is_empty()) {
+        inv = inv.arg("--ref-image-pixels").arg(req.ref_image_pixels.to_string());
     }
     if let Some(dir) = r.sd_cli.parent() {
         inv = inv.cwd(dir);

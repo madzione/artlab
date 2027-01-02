@@ -362,6 +362,11 @@ fn clear(studio: &mut Studio, ctx: &egui::Context, tool: &Tool, what: What) -> O
             f.start_over(what);
             put(studio, f, |s| &mut s.pics.extract)
         }
+        Tool::Pic(PicTool::Styles) => {
+            let mut f = studio.pics.style_form.clone();
+            f.start_over(what, pics::StyleForm::fresh(studio));
+            put(studio, f, |s| &mut s.pics.style_form)
+        }
         Tool::Pic(PicTool::Finish) => {
             let mut other = studio.pics.finish.clone();
             pics::finish::reset(studio);
@@ -682,6 +687,19 @@ mod tests {
         assert!(s.pics.extract.source.is_some() && s.pics.extract.words.is_empty());
         undo(&mut s, &ctx);
         assert_eq!(s.pics.extract.words, "dog");
+
+        s.pics.tool = PicTool::Styles;
+        let f = &mut s.pics.style_form;
+        (f.name, f.description, f.ref_count) = ("Ink".into(), "sumi ink".into(), 4);
+        start_over(&mut s, &ctx, What::Settings);
+        assert_eq!(
+            (s.pics.style_form.name.as_str(), s.pics.style_form.description.as_str(), s.pics.style_form.ref_count),
+            ("Ink", "sumi ink", 1)
+        );
+        start_over(&mut s, &ctx, What::Inputs);
+        assert!(s.pics.style_form.name.is_empty() && s.pics.style_form.description.is_empty());
+        undo(&mut s, &ctx);
+        assert_eq!(s.pics.style_form.description, "sumi ink");
 
         s.pics.tool = PicTool::Finish;
         let f = &mut s.pics.finish;

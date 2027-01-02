@@ -1,16 +1,17 @@
 # Image studio
 
-Everything Qwen-Image 2.1 can do with pictures, in seven tools and a board view. It shares the gallery, the queue for the GPU and the library with the other
+Everything Qwen-Image 2.1 can do with pictures, in eight tools and a board view. It shares the gallery, the queue for the GPU and the library with the other
 studios; **Make 3D** sends any picture to the 3D studio.
 
 | Tool | Does | Command line |
 |---|---|---|
-| **Generate** | text or sketch to pictures: seven shapes, about 1 or 4 megapixels, transparent backgrounds | `image generate "…" [--sketch s.png]` |
+| **Generate** | text, sketch, or saved art style to pictures: seven shapes, about 1 or 4 megapixels, transparent backgrounds | `image generate "…" [--sketch s.png] [--style S]` |
 | **Edit** | changes a picture by a sentence, and by marks drawn on it | `image edit "…" --source P [--marks m.png]` |
 | **Inpaint** | redraws only a painted area | `image inpaint "…" --source P --mask m.png` |
 | **Compose** | up to ten pictures into one | `image compose "@knight in @tavern" --pictures a,b` |
 | **Extend** | draws past the edges, or zooms out | `image extend --source P --extend L,T,R,B` |
 | **[Extract](#extract)** | makes a picture of each person, animal or object in a picture | `image extract "dog, ball" --source P` |
+| **[Styles](#art-styles)** | reusable art style library with generated or imported reference images | `style create`, `import`, `add-ref`, `list` |
 | **Finish** | enlarges, cuts out, saves a copy | `image upscale`, `cutout`, `redraw` |
 
 ## Working with it
@@ -29,6 +30,15 @@ studios; **Make 3D** sends any picture to the 3D studio.
 In Generate, **Guide with a sketch** opens a drawing pad on the canvas with a pen, straight line, box, circle (outline or filled), eraser, ten colours, undo/redo and a **Sketch · Result · Split** view once a picture is drawn. An existing sketch or line drawing can also be loaded from a file or the Library and drawn over.
 
 **Loose · Balanced · Close** (`--sketch-follow`) sets how tightly Qwen-Image 2.1 follows the sketch's layout and shapes: **Close** sends the crisp sketch at up to one megapixel, **Balanced** softens it lightly at 512², and **Loose** blurs it into rough massing at 256². The original sketch is kept beside each generated version (`picture-N.sketch.png` and `.sketch.json`), so **New version** brings it back for another pass.
+
+### Art styles
+
+**Styles** ships a bundled starter library of eighteen curated visual styles with pre-generated reference images (`assets/styles/`), ready to pick immediately without setup: *Modern Anime*, *3D Animated Film*, *2D Classic Animation*, *Fantasy Concept Art*, *Gouache Storybook*, *Watercolor Wash*, *Oil Impasto*, *Cyberpunk Neon*, *Cinematic 35mm Film*, *Ukiyo-e Woodblock*, *Charcoal & Ink*, *Retro Risograph*, *Art Nouveau Poster*, *Cel-Shaded Anime*, *Noir Graphic Novel*, *Isometric Pixel Art*, *Clay Diorama*, and *Low-Poly Stylized*. Custom user styles live in `<library>/styles/<id>/` (or inside the encrypted vault when created while hidden assets are shown). Each style holds a visual description (medium, brushwork, palette, lighting, texture), category, optional leave-out words, notes, and **one to four reference images** with provenance records.
+
+- **Visual style browser.** Clicking the **Art style** card in **Generate**, **Compose**, **Edit**, or **3D › Picture** opens a visual thumbnail grid filtered by *All · My styles · Starter* and category (*Illustration*, *Painting*, *Comic & Anime*, *Print & Ink*, *Retro & 3D*, *Photo & Film*). On the command line, `--style NAME` and `--style-follow subtle|balanced|strong` work on `image generate`, `image compose`, `image edit`, and `create`.
+- **Create, customize or import.** Create a custom style with 1 showcase reference image by default (up to 4) using Qwen-Image 2.1 (`artlab style create "…" [--refs 1..4]`), duplicate any bundled starter style to customize it (**Customize** / `artlab style duplicate`), or import 1–4 existing files or Library pictures without GPU (`artlab style import …`, or right-click any picture in the Gallery → **Save as art style…**). Existing custom styles can be renamed, edited, expanded (`artlab style add-ref`), regenerated in place (`--replace N`), or trimmed (`artlab style remove-ref`).
+- **Extract style from a picture.** In **Styles**, **Extract style from picture…** (`artlab style describe <picture>`) asks the prompt helper (or Qwen3-VL) to describe strictly the visual style traits (medium, brushwork, linework, palette, lighting, texture) while ignoring the picture's subject.
+- **How style transfer runs.** **Subtle · Balanced · Strong** (`--style-follow`) sets both the style-transfer wording and, in **Generate**, the VAE reference pixel budget (`192²` · `256²` · `384²` per reference, capped within `3 × 512²` total across all references). Keeping reference pixels compact lets Qwen-Image 2.1 transfer medium, brushwork, palette and lighting while discarding the reference image's layout. In **Edit** and **Compose**, whenever the style has a visual description (all bundled starters and generated/extracted styles), artlab keeps the edited/composed picture(s) at full resolution and applies the style through restyle wording and leave-out words instead of passing a 512² style image beside `picture 1` (preventing style-reference objects from being composited into the edited scene); **Edit** also allows leaving the change sentence empty to restyle the picture directly. The style directive and traits are placed at the start of the prompt sent to Qwen-Image 2.1 (and reinforced at the end) so long prompts don't drown out the chosen medium. When an art style is selected, **Improve wording** (`image words --style NAME`) and **Change wording** write a **style-neutral** scene description (subject, pose, setting, framing, colours and lighting direction with no camera, photographic, or medium wording baked in), so you can switch freely between any art styles without re-running *Improve wording*; if you already improved a prompt before picking a style, a one-time **Make wording style-neutral** link directly under the style bar strips the baked-in medium words once for all styles. A style combines cleanly with **Guide with a sketch** (picture 1 is the sketch; pictures 2..N are the style references), **Leave out** merges style and prompt negative words at generation time without leaking into the version's saved *Leave out* box, and **New version** / **More like this** restore the style from the picture's provenance record. In **3D › Picture**, Qwen-Image 2.1 reads the style reference image(s) directly while FLUX.2 klein applies the style's visual description and leave-out words.
 
 ### Edit with marks
 
@@ -176,6 +186,9 @@ wants long descriptions.
 | **"Remove everything inside the outlines"** | removed the outlines and kept the things: they have to be named |
 | **Complete on a small, tight picture** | a man of 130 × 480 pixels behind others got half a chest: the new parts stopped at the old outline |
 | **Complete with "draw only the missing parts"** of a "cut-out" | no arm and no legs where there was little room, and a purple background that left a halo |
+| **Style transfer at 512² reference pixels or with portrait/framed/landscape references** | Qwen-Image 2.1 locked onto reference portraits (copying hair/species onto new characters), foreground frames/signs (window borders, vertical neon signs), or full landscapes/roads; `256²` Balanced reference pixels + explicit new-composition wording + self-contained unframed still-life/material showcase subjects eliminated identity and layout leakage across all eighteen starter styles |
+| **Sending a 512² style reference image beside picture 1 in Edit** | Qwen-Image 2.1 treated the two 512² references as a multi-image composite, pasting objects from the style image into the edited photo (e.g. a wooden sailboat in a knight's hand, or a willow and bridge into a street) or replacing picture 1 altogether; keeping picture 1 at native resolution and driving Edit/Compose restyling through the style's visual description eliminated leakage completely (falling back to image refs only for description-less imported styles) |
+| **4×4 shuffled texture-mosaic swatches for style transfer** | broke object leakage on some styles, but Qwen-Image 2.1's 2D VAE positional alignment copied the 4×4 grid lines onto Ukiyo-e and Art Nouveau results |
 | **ControlNets, layers** | none exist for Qwen-Image 2.1 |
 
 ## Known limits
