@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 use artlab_core::Library;
 use artlab_core::provenance::Record;
+use artlab_core::settings::SetModel;
 use artlab_engines::catalog::Resolved;
 use artlab_engines::llama::{Ask, Session};
 use artlab_engines::video::ffmpeg;
@@ -355,7 +356,8 @@ pub(super) async fn run(
             system.push_str(words::STYLE_NEUTRAL);
         }
         let text = ask(kind, &job.change, &job.text, made, &shown);
-        let ask = Ask { system, text, pictures, max_tokens: 4_000, temperature: 0.4, top_k: TOP_K, ..Default::default() };
+        let helper = r.recipe(SetModel::Helper).helper;
+        let ask = Ask { system, text, pictures, temperature: 0.4, top_k: TOP_K, ..Default::default() }.with_helper(4_000, &helper);
         session.ask(&ask, on, cancel).await
     }
     .await;

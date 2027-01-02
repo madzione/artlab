@@ -13,6 +13,146 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT: &str = "Default";
 
+/// Default context window for the prompt helper (`llama-server -c`).
+pub const DEFAULT_HELPER_CONTEXT: u32 = 16_384;
+
+/// Default thinking token budget when a prompt helper set enables thinking.
+pub const DEFAULT_THINKING_BUDGET: u32 = 2_048;
+
+/// Reasoning effort level sent to chat templates that support it (`llama.cpp` `reasoning_effort`).
+/// `Auto` omits the field so models without effort levels (such as Gemma 4) aren't rejected and models that
+/// support it keep their template default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThinkingEffort {
+    #[default]
+    Auto,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    #[serde(rename = "xhigh")]
+    XHigh,
+    Max,
+}
+
+impl ThinkingEffort {
+    pub const ALL: [Self; 7] = [Self::Auto, Self::Minimal, Self::Low, Self::Medium, Self::High, Self::XHigh, Self::Max];
+
+    /// Value sent in `llama-server`'s `/v1/chat/completions` JSON (`reasoning_effort`); `None` omits the field.
+    pub fn api_value(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Auto => return None,
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
+        })
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Model default",
+            Self::Minimal => "Minimal",
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+            Self::XHigh => "Extra high",
+            Self::Max => "Max",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" | "default" | "model" => Some(Self::Auto),
+            "minimal" => Some(Self::Minimal),
+            "low" => Some(Self::Low),
+            "medium" | "med" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "xhigh" | "extra-high" | "extra_high" => Some(Self::XHigh),
+            "max" => Some(Self::Max),
+            _ => None,
+        }
+    }
+}
+
+/// Token budget for a prompt helper's thinking block (`llama.cpp` `thinking_budget_tokens`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThinkingBudget {
+    /// No cap on thinking tokens (bounded only by the server's context window).
+    Unlimited,
+    /// Cap the thinking block to this many tokens (`0` closes thinking immediately).
+    Tokens(u32),
+}
+
+impl ThinkingBudget {
+    pub fn parse(s: &str) -> Option<Self> {
+        let t = s.trim().to_ascii_lowercase();
+        if matches!(t.as_str(), "unlimited" | "none" | "auto" | "-1") {
+            return Some(Self::Unlimited);
+        }
+        t.parse::<u32>().ok().map(Self::Tokens)
+    }
+}
+
+/// How a prompt helper set runs (`SetModel::Helper`, docs/prompt-helper.md): thinking on/off, optional reasoning
+/// effort, thinking token budget, and context size. `None`: take from Default (or today's values on Default).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HelperRecipe {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<ThinkingEffort>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_budget: Option<ThinkingBudget>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<u32>,
+}
+
+impl HelperRecipe {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn over(&self, base: &Self) -> Self {
+        Self {
+            thinking: self.thinking.or(base.thinking),
+            effort: self.effort.or(base.effort),
+            thinking_budget: self.thinking_budget.or(base.thinking_budget),
+            context: self.context.or(base.context),
+        }
+    }
+
+    /// One-line summary for set cards, the chip menu, and `artlab sets list`.
+    pub fn summary(&self) -> String {
+        let thinking = self.thinking.unwrap_or(false);
+        let ctx = self.context.unwrap_or(DEFAULT_HELPER_CONTEXT);
+        let mut parts = vec![if thinking { "Thinking on".to_string() } else { "Thinking off".to_string() }];
+        if thinking {
+            let effort = self.effort.unwrap_or(ThinkingEffort::Auto);
+            if effort != ThinkingEffort::Auto {
+                parts.push(effort.label().to_lowercase());
+            }
+            match self.thinking_budget.unwrap_or(ThinkingBudget::Tokens(DEFAULT_THINKING_BUDGET)) {
+                ThinkingBudget::Unlimited => parts.push("unlimited".into()),
+                ThinkingBudget::Tokens(n) => parts.push(format!("{n} budget")),
+            }
+        }
+        if ctx != DEFAULT_HELPER_CONTEXT {
+            if ctx.is_multiple_of(1024) {
+                parts.push(format!("{}k ctx", ctx / 1024));
+            } else {
+                parts.push(format!("{ctx} ctx"));
+            }
+        }
+        parts.join(" · ")
+    }
+}
+
 /// The models that have sets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SetModel {
@@ -128,13 +268,15 @@ impl SetModel {
         }
     }
 
-    /// Whether runs take a recipe at all (the helper only answers).
+    /// Whether runs take a recipe at all (every model has one: draw recipes for image/video/music, thinking & context
+    /// options for the prompt helper).
     pub fn has_recipe(self) -> bool {
-        !matches!(self, Self::Helper)
+        true
     }
 
-    /// Today's values (docs/image-studio.md, docs/music-studio.md, docs/video-studio.md): what a set draws with unless it says otherwise.
-    /// The engines' and pipeline's constants are checked against these in their tests.
+    /// Today's values (docs/image-studio.md, docs/music-studio.md, docs/video-studio.md, docs/prompt-helper.md): what a
+    /// set runs with unless it says otherwise. The engines' and pipeline's constants are checked against these in their
+    /// tests.
     pub fn base_recipe(self) -> Recipe {
         match self {
             Self::QwenImage => Recipe {
@@ -146,14 +288,24 @@ impl SetModel {
                     ..Default::default()
                 },
                 fast: Fast { way: Some(FastWay::Turbo), draw: Draw { steps: Some(8), guidance: Some(1.0), ..Default::default() } },
+                ..Default::default()
             },
             // Fast: HyperFlow H3 Flash at 6 steps on its own schedule (docs/video-studio.md#fast-is-hyperflow-h3-flash).
             Self::H3 => Recipe {
                 standard: Draw { steps: Some(30), ..Default::default() },
                 fast: Fast { way: Some(FastWay::Turbo), draw: Draw { steps: Some(6), ..Default::default() } },
+                ..Default::default()
             },
-            Self::AceMusic => Recipe { standard: Draw { steps: Some(15), ..Default::default() }, fast: Fast::default() },
-            Self::Helper => Recipe::default(),
+            Self::AceMusic => Recipe { standard: Draw { steps: Some(15), ..Default::default() }, ..Default::default() },
+            Self::Helper => Recipe {
+                helper: HelperRecipe {
+                    thinking: Some(false),
+                    effort: Some(ThinkingEffort::Auto),
+                    thinking_budget: Some(ThinkingBudget::Tokens(DEFAULT_THINKING_BUDGET)),
+                    context: Some(DEFAULT_HELPER_CONTEXT),
+                },
+                ..Default::default()
+            },
         }
     }
 }
@@ -277,6 +429,8 @@ pub struct Recipe {
     pub standard: Draw,
     #[serde(skip_serializing_if = "Fast::is_empty")]
     pub fast: Fast,
+    #[serde(skip_serializing_if = "HelperRecipe::is_empty")]
+    pub helper: HelperRecipe,
 }
 
 impl Fast {
@@ -294,6 +448,7 @@ impl Recipe {
         Recipe {
             standard: self.standard.over(&base.standard),
             fast: Fast { way: self.fast.way.clone().or_else(|| base.fast.way.clone()), draw: self.fast.draw.over(&base.fast.draw) },
+            helper: self.helper.over(&base.helper),
         }
     }
 
@@ -589,5 +744,46 @@ mod tests {
         let file: ModelSet = serde_json::from_str(r#"{"name":"x","files":{"vae":"download","fl2va":{"file":"/a.gguf"}}}"#).unwrap();
         assert_eq!(file.files["vae"], Source::Download);
         assert_eq!(file.own_files(), 1);
+    }
+
+    #[test]
+    fn helper_recipe_inherits_round_trips_and_summarises() {
+        let mut h = ModelSets::default();
+        let d = h.recipe(SetModel::Helper, h.default_set());
+        assert_eq!(d.helper.thinking, Some(false));
+        assert_eq!(d.helper.effort, Some(ThinkingEffort::Auto));
+        assert_eq!(d.helper.thinking_budget, Some(ThinkingBudget::Tokens(DEFAULT_THINKING_BUDGET)));
+        assert_eq!(d.helper.context, Some(DEFAULT_HELPER_CONTEXT));
+        assert_eq!(d.helper.summary(), "Thinking off");
+
+        let i = h.add("Muse Glimmer 1.5");
+        h.sets[i].recipe.helper = HelperRecipe {
+            thinking: Some(true),
+            effort: Some(ThinkingEffort::Low),
+            thinking_budget: Some(ThinkingBudget::Tokens(4_096)),
+            context: Some(32_768),
+        };
+        let r = h.recipe(SetModel::Helper, &h.sets[i]);
+        assert_eq!(r.helper.summary(), "Thinking on · low · 4096 budget · 32k ctx");
+
+        let json = serde_json::to_string(&h.sets[i]).unwrap();
+        assert!(json.contains(r#""thinking":true"#) && json.contains(r#""effort":"low""#), "{json}");
+        let back: ModelSet = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, h.sets[i]);
+
+        // Child set inherits Default's changes for unset fields.
+        h.sets[0].recipe.helper.context = Some(24_576);
+        let j = h.add("Gemma Thinking");
+        h.sets[j].recipe.helper.thinking = Some(true);
+        h.sets[j].recipe.helper.thinking_budget = Some(ThinkingBudget::Unlimited);
+        let r2 = h.recipe(SetModel::Helper, &h.sets[j]);
+        assert_eq!(r2.helper.context, Some(24_576));
+        assert_eq!(r2.helper.summary(), "Thinking on · unlimited · 24k ctx");
+
+        assert_eq!(ThinkingEffort::parse("xhigh"), Some(ThinkingEffort::XHigh));
+        assert_eq!(ThinkingEffort::parse("default"), Some(ThinkingEffort::Auto));
+        assert_eq!(ThinkingBudget::parse("unlimited"), Some(ThinkingBudget::Unlimited));
+        assert_eq!(ThinkingBudget::parse("2048"), Some(ThinkingBudget::Tokens(2048)));
+        assert_eq!(ThinkingBudget::parse("bad"), None);
     }
 }

@@ -2,8 +2,8 @@
 //! the prompt helper. The sets as cards; the chosen set's files, where each comes from, its size and check; its
 //! Standard and Fast recipe; its LoRA folder; the model's extras (downloads every set uses); the engine it runs on.
 
-use artlab_core::model_sets::DEFAULT;
-use artlab_core::settings::{FastWay, ModelSet, SetModel, Source};
+use artlab_core::model_sets::{DEFAULT, DEFAULT_HELPER_CONTEXT, DEFAULT_THINKING_BUDGET};
+use artlab_core::settings::{FastWay, ModelSet, SetModel, Source, ThinkingBudget, ThinkingEffort};
 use artlab_engines::catalog::{self, Check, Resolved, WeightSet};
 use bevy_egui::egui;
 use egui::{Margin, RichText, Sense, Stroke, vec2};
@@ -168,8 +168,20 @@ pub(super) fn page(ui: &mut egui::Ui, studio: &mut Studio, m: SetModel, acts: &m
                 );
                 if m.has_recipe() {
                     let rec = sets.recipe(m, set);
-                    let line = if m.has_fast() { rec.fast_summary(m) } else { format!("{} steps", rec.standard.run_steps().unwrap_or(0)) };
-                    p.text(egui::pos2(x, rect.top() + 63.0), egui::Align2::LEFT_CENTER, line, egui::FontId::proportional(11.5), *TEXT3);
+                    let line = if m == SetModel::Helper {
+                        rec.helper.summary()
+                    } else if m.has_fast() {
+                        rec.fast_summary(m)
+                    } else {
+                        format!("{} steps", rec.standard.run_steps().unwrap_or(0))
+                    };
+                    p.text(
+                        egui::pos2(x, rect.top() + 63.0),
+                        egui::Align2::LEFT_CENTER,
+                        clip(&line, w - 28.0, 6.0),
+                        egui::FontId::proportional(11.5),
+                        *TEXT3,
+                    );
                 }
                 if resp.clicked() {
                     clicked = Some(set.name.clone());
@@ -202,7 +214,10 @@ pub(super) fn page(ui: &mut egui::Ui, studio: &mut Studio, m: SetModel, acts: &m
             ui.add_space(4.0);
             files_table(ui, studio, m, &set, acts);
         });
-    if m.has_recipe() {
+    if m == SetModel::Helper {
+        ui.add_space(8.0);
+        helper_recipe(ui, studio, &set);
+    } else if m.has_recipe() {
         ui.add_space(8.0);
         recipe(ui, studio, m, &set, acts);
     }
@@ -450,6 +465,115 @@ fn source_menu(
             }
         }
     }
+}
+
+fn helper_recipe(ui: &mut egui::Ui, studio: &mut Studio, set: &ModelSet) {
+    let sets = studio.settings_edit.model_sets.get(SetModel::Helper).clone();
+    let Some(i) = sets.index_of(&set.name) else { return };
+    let full = sets.recipe(SetModel::Helper, set).helper;
+    let thinking_now = full.thinking.unwrap_or(false);
+    let effort_now = full.effort.unwrap_or(ThinkingEffort::Auto);
+    let budget_now = full.thinking_budget.unwrap_or(ThinkingBudget::Tokens(DEFAULT_THINKING_BUDGET));
+    let context_now = full.context.unwrap_or(DEFAULT_HELPER_CONTEXT);
+    card(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Thinking & context").font(theme::semibold(13.5)).color(*TEXT));
+            ui.label(RichText::new("how this set reasons and how much room it gets").size(11.5).color(*TEXT3));
+        });
+        let own = &mut studio.settings_edit.model_sets.get_mut(SetModel::Helper).sets[i].recipe.helper;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Thinking").size(12.5).color(*TEXT2));
+            let mut t = thinking_now;
+            theme::segmented(
+                ui,
+                &mut t,
+                &[
+                    (false, "Off", "Fast answers without internal thinking (Gemma 4's default)"),
+                    (true, "On", "Let the model think before answering (needed for always-thinking models such as Muse Glimmer 1.5)"),
+                ],
+            );
+            if t != thinking_now {
+                own.thinking = Some(t);
+            }
+            ui.add_space(12.0);
+            ui.label(RichText::new("Context").size(12.5).color(*TEXT2))
+                .on_hover_text("Total token window passed to llama-server (-c): prompt, pictures, thinking and answer combined.");
+            let mut ctx = own.context.unwrap_or(context_now);
+            if ui.add(egui::DragValue::new(&mut ctx).range(4_096..=131_072).speed(256.0).suffix(" tokens")).changed() {
+                own.context = Some(ctx);
+            }
+        });
+        if thinking_now {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Effort").size(12.5).color(*TEXT2)).on_hover_text(
+                    "Sent as reasoning_effort to models whose template supports effort levels (e.g. Muse Glimmer 1.5: Low–Extra high). \
+                     Leave on Model default for models without effort levels (such as Gemma 4).",
+                );
+                let mut eff = effort_now;
+                egui::ComboBox::from_id_salt(("helper-effort", &set.name)).width(126.0).selected_text(eff.label()).show_ui(ui, |ui| {
+                    for e in ThinkingEffort::ALL {
+                        ui.selectable_value(&mut eff, e, e.label());
+                    }
+                });
+                if eff != effort_now {
+                    own.effort = Some(eff);
+                }
+                ui.add_space(12.0);
+                ui.label(RichText::new("Thinking budget").size(12.5).color(*TEXT2)).on_hover_text(
+                    "Maximum tokens the model may spend thinking (thinking_budget_tokens). Added on top of each task's answer length \
+                     so thinking never cuts off the answer.",
+                );
+                let mut unlimited = matches!(budget_now, ThinkingBudget::Unlimited);
+                if ui.checkbox(&mut unlimited, RichText::new("Unlimited").size(12.0)).changed() {
+                    own.thinking_budget =
+                        Some(if unlimited { ThinkingBudget::Unlimited } else { ThinkingBudget::Tokens(DEFAULT_THINKING_BUDGET) });
+                }
+                if !unlimited {
+                    let mut tok = match budget_now {
+                        ThinkingBudget::Tokens(n) => n,
+                        ThinkingBudget::Unlimited => DEFAULT_THINKING_BUDGET,
+                    };
+                    if ui.add(egui::DragValue::new(&mut tok).range(0..=32_768).speed(64.0).suffix(" tokens")).changed() {
+                        own.thinking_budget = Some(ThinkingBudget::Tokens(tok));
+                    }
+                }
+            });
+            if let ThinkingBudget::Tokens(tok) = budget_now
+                && tok.saturating_add(6_000) > context_now
+            {
+                ui.label(
+                    RichText::new(
+                        "The thinking budget is close to the context window: raise Context (for example to 32768) so long instructions, pictures, thinking and the answer all fit.",
+                    )
+                    .size(11.5)
+                    .color(*WARN),
+                );
+            }
+            ui.label(
+                RichText::new(
+                    "The thinking budget is added on top of each task's answer length (Unlimited lets the model use the context window). \
+                     Leave Effort on Model default for models without effort levels (Gemma 4); pick Low or Medium for models such as Muse Glimmer 1.5.",
+                )
+                .size(11.5)
+                .color(*TEXT3),
+            );
+        } else {
+            ui.label(
+                RichText::new(
+                    "Off gives fast replies on models that support it (Gemma 4's default). Turn On for models that always think \
+                     (such as Muse Glimmer 1.5) or to let Gemma 4 reason before writing.",
+                )
+                .size(11.5)
+                .color(*TEXT3),
+            );
+        }
+        if !set.recipe.helper.is_empty()
+            && set.name != DEFAULT
+            && theme::link(ui, icon::ARROW_COUNTER_CLOCKWISE, "As Default", true).clicked()
+        {
+            *own = Default::default();
+        }
+    });
 }
 
 fn recipe(ui: &mut egui::Ui, studio: &mut Studio, m: SetModel, set: &ModelSet, acts: &mut Vec<Act>) {

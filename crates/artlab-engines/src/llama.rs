@@ -11,6 +11,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use artlab_core::model_sets::{DEFAULT_HELPER_CONTEXT, DEFAULT_THINKING_BUDGET, HelperRecipe, ThinkingBudget, ThinkingEffort};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use futures_util::StreamExt;
@@ -23,13 +24,14 @@ use crate::Progress;
 use crate::catalog::HelperModel;
 use crate::process::{Cancelled, Invocation};
 
-/// The context the server is started with: Qwen's instructions are 2.5–5 k tokens, a picture ~1 k, and the
-/// answers up to ~2 k.
-pub const CONTEXT: u32 = 16_384;
+/// Default context the server is started with: Qwen's instructions are 2.5–5 k tokens, a picture ~1 k, and the
+/// answers up to ~2 k. Helper sets can override this via [`HelperRecipe::context`].
+pub const CONTEXT: u32 = DEFAULT_HELPER_CONTEXT;
 
 /// The `llama-server` invocation: every layer on the GPU, Jinja chat templates (the GGUF's own), thinking
 /// returned apart from the answer.
 pub fn server_command(llama_server: &Path, m: &HelperModel, port: u16) -> Invocation {
+    let ctx = if m.context == 0 { CONTEXT } else { m.context };
     let mut inv = Invocation::new(llama_server)
         .arg("--host")
         .arg("127.0.0.1")
@@ -37,7 +39,7 @@ pub fn server_command(llama_server: &Path, m: &HelperModel, port: u16) -> Invoca
         .arg(port.to_string())
         .arg("-m")
         .arg(&m.model)
-        .args(["-ngl", "999", "-c", &CONTEXT.to_string(), "--jinja", "--reasoning-format", "deepseek", "--no-webui", "-np", "1"]);
+        .args(["-ngl", "999", "-c", &ctx.to_string(), "--jinja", "--reasoning-format", "deepseek", "--no-webui", "-np", "1"]);
     if let Some(mm) = &m.mmproj {
         inv = inv.arg("--mmproj").arg(mm);
     }
@@ -57,13 +59,50 @@ pub struct Ask {
     pub sounds: Vec<PathBuf>,
     /// Let the model think first.
     pub thinking: bool,
-    pub max_tokens: u32,
+    /// Optional reasoning effort passed to templates that support it (`llama.cpp` `reasoning_effort`).
+    pub reasoning_effort: Option<ThinkingEffort>,
+    /// Optional hard token cap on the thinking block (`llama.cpp` `thinking_budget_tokens`); `None` leaves it unrestricted.
+    pub thinking_budget: Option<u32>,
+    /// Total output token cap (thinking + answer); `None` lets the server generate up to the context window.
+    pub max_tokens: Option<u32>,
     /// Gemma 4's own sampling (its generation_config): temperature 1.0, top-p 0.95, top-k 64.
     pub temperature: f32,
     /// 0: llama.cpp's default (40).
     pub top_k: u32,
     /// None: a random one.
     pub seed: Option<u32>,
+}
+
+impl Ask {
+    /// Apply a prompt helper set's thinking configuration on top of a task's `answer_tokens` budget.
+    ///
+    /// In `llama.cpp`, `max_tokens` covers thinking and answer tokens combined:
+    /// - Thinking off: `enable_thinking = false`, `max_tokens = Some(answer_tokens)`.
+    /// - Thinking on with a token budget `B`: `thinking_budget_tokens = B`, `max_tokens = Some(answer_tokens + B)`.
+    /// - Thinking on with an unlimited budget: both `thinking_budget_tokens` and `max_tokens` are omitted so the
+    ///   model can finish thinking and answering within the server's context window.
+    pub fn with_helper(mut self, answer_tokens: u32, h: &HelperRecipe) -> Self {
+        let thinking = h.thinking.unwrap_or(false);
+        self.thinking = thinking;
+        if thinking {
+            self.reasoning_effort = h.effort.filter(|e| e.api_value().is_some());
+            match h.thinking_budget.unwrap_or(ThinkingBudget::Tokens(DEFAULT_THINKING_BUDGET)) {
+                ThinkingBudget::Tokens(budget) => {
+                    self.thinking_budget = Some(budget);
+                    self.max_tokens = Some(answer_tokens.saturating_add(budget));
+                }
+                ThinkingBudget::Unlimited => {
+                    self.thinking_budget = None;
+                    self.max_tokens = None;
+                }
+            }
+        } else {
+            self.reasoning_effort = None;
+            self.thinking_budget = None;
+            self.max_tokens = Some(answer_tokens);
+        }
+        self
+    }
 }
 
 fn data_url(p: &Path) -> Result<String> {
@@ -89,12 +128,20 @@ pub fn request_body(a: &Ask) -> Result<Value> {
     let mut body = json!({
         "messages": messages,
         "stream": true,
-        "max_tokens": a.max_tokens,
         "temperature": a.temperature,
         "top_p": 0.95,
         "top_k": if a.top_k == 0 { 40 } else { a.top_k },
         "chat_template_kwargs": { "enable_thinking": a.thinking },
     });
+    if let Some(max_tokens) = a.max_tokens {
+        body["max_tokens"] = max_tokens.into();
+    }
+    if let Some(effort) = a.reasoning_effort.and_then(ThinkingEffort::api_value) {
+        body["reasoning_effort"] = effort.into();
+    }
+    if let Some(budget) = a.thinking_budget {
+        body["thinking_budget_tokens"] = budget.into();
+    }
     if let Some(seed) = a.seed {
         body["seed"] = seed.into();
     }
@@ -114,14 +161,21 @@ fn drain_sse_lines(pending: &mut Vec<u8>) -> Vec<String> {
 
 /// One streamed chunk: (thinking, answer) text it adds.
 pub fn parse_chunk(line: &str) -> Option<(String, String)> {
+    let (think, say, _) = parse_sse_chunk(line)?;
+    Some((think, say))
+}
+
+fn parse_sse_chunk(line: &str) -> Option<(String, String, Option<String>)> {
     let data = line.strip_prefix("data:")?.trim();
     if data == "[DONE]" {
         return None;
     }
     let v: Value = serde_json::from_str(data).ok()?;
-    let d = &v["choices"][0]["delta"];
+    let c = &v["choices"][0];
+    let d = &c["delta"];
     let s = |k: &str| d[k].as_str().unwrap_or("").to_string();
-    Some((s("reasoning_content"), s("content")))
+    let finish = c["finish_reason"].as_str().map(String::from);
+    Some((s("reasoning_content"), s("content"), finish))
 }
 
 /// What the helper answers under Qwen's rewriter instructions: the new words, and the shape it suggests ("16:9"; I2I may
@@ -183,11 +237,12 @@ async fn copy_to_log(mut src: impl tokio::io::AsyncRead + Unpin, log: PathBuf) {
     }
 }
 
-/// What came back: the answer, the thinking before it, and how long it all took.
+/// What came back: the answer, the thinking before it, whether generation hit its token/context cap, and how long it all took.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Answer {
     pub text: String,
     pub thinking: String,
+    pub truncated: bool,
     pub seconds: f32,
 }
 
@@ -312,6 +367,7 @@ impl Session {
             bail!("llama-server refused the question ({status}): {}", text.chars().take(400).collect::<String>());
         }
         let mut out = Answer::default();
+        let mut finish_reason: Option<String> = None;
         let mut stream = resp.bytes_stream();
         // Buffer raw bytes until '\n' so multi-byte UTF-8 sequences split across TCP chunks decode cleanly.
         let mut pending: Vec<u8> = Vec::new();
@@ -326,9 +382,12 @@ impl Session {
             let Some(chunk) = chunk else { break };
             pending.extend_from_slice(&chunk?);
             for line in drain_sse_lines(&mut pending) {
-                if let Some((think, say)) = parse_chunk(line.trim()) {
+                if let Some((think, say, finish)) = parse_sse_chunk(line.trim()) {
                     out.thinking.push_str(&think);
                     out.text.push_str(&say);
+                    if finish.is_some() {
+                        finish_reason = finish;
+                    }
                 }
             }
             if last.elapsed() > Duration::from_millis(250) {
@@ -345,21 +404,37 @@ impl Session {
         }
         if !pending.is_empty() {
             let line = String::from_utf8_lossy(&pending);
-            if let Some((think, say)) = parse_chunk(line.trim()) {
+            if let Some((think, say, finish)) = parse_sse_chunk(line.trim()) {
                 out.thinking.push_str(&think);
                 out.text.push_str(&say);
+                if finish.is_some() {
+                    finish_reason = finish;
+                }
             }
         }
+        out.truncated = finish_reason.as_deref() == Some("length");
         out.seconds = started.elapsed().as_secs_f32();
+        let finish_note = finish_reason.as_deref().unwrap_or("unknown");
         tokio::fs::OpenOptions::new()
             .append(true)
             .open(log)
             .await?
-            .write_all(format!("\n--- thinking ({} chars)\n{}\n--- answer\n{}\n", out.thinking.len(), out.thinking, out.text).as_bytes())
+            .write_all(
+                format!(
+                    "\n--- thinking ({} chars)\n{}\n--- answer (finish: {finish_note})\n{}\n",
+                    out.thinking.len(),
+                    out.thinking,
+                    out.text
+                )
+                .as_bytes(),
+            )
             .await
             .ok();
         if out.text.trim().is_empty() {
-            bail!("The model gave no answer (it may have run out of room while thinking); see {}", log.display());
+            bail!(
+                "The model gave no answer (it may have run out of room while thinking — adjust Thinking, Effort, Thinking budget or Context in Setup › Prompt helper); see {}",
+                log.display()
+            );
         }
         Ok(out)
     }
@@ -371,13 +446,22 @@ mod tests {
 
     #[test]
     fn command_puts_everything_on_the_gpu() {
-        let m = HelperModel { model: "/m/pe.gguf".into(), mmproj: Some("/m/mm.gguf".into()), system: None };
+        let m = HelperModel { model: "/m/pe.gguf".into(), mmproj: Some("/m/mm.gguf".into()), system: None, context: 0 };
         let s = server_command(Path::new("/e/llama-server"), &m, 4321).display();
-        for want in
-            ["--port 4321", "-m /m/pe.gguf", "--mmproj /m/mm.gguf", "-ngl 999", "--jinja", "--reasoning-format deepseek", "127.0.0.1"]
-        {
+        for want in [
+            "--port 4321",
+            "-m /m/pe.gguf",
+            "--mmproj /m/mm.gguf",
+            "-ngl 999",
+            "-c 16384",
+            "--jinja",
+            "--reasoning-format deepseek",
+            "127.0.0.1",
+        ] {
             assert!(s.contains(want), "{want} missing in {s}");
         }
+        let wide = HelperModel { context: 32_768, ..m };
+        assert!(server_command(Path::new("/e/llama-server"), &wide, 4321).display().contains("-c 32768"));
     }
 
     #[test]
@@ -390,7 +474,7 @@ mod tests {
             text: "make it night".into(),
             pictures: vec![p],
             thinking: true,
-            max_tokens: 100,
+            max_tokens: Some(100),
             temperature: 1.0,
             top_k: 64,
             ..Default::default()
@@ -401,8 +485,56 @@ mod tests {
         assert!(c[0]["image_url"]["url"].as_str().unwrap().starts_with("data:image/png;base64,"));
         assert_eq!(c[1]["text"], "make it night");
         assert_eq!(v["chat_template_kwargs"]["enable_thinking"], true);
+        assert_eq!(v["max_tokens"], 100);
+        assert!(v.get("reasoning_effort").is_none());
+        assert!(v.get("thinking_budget_tokens").is_none());
         let none = request_body(&Ask { text: "x".into(), ..Default::default() }).unwrap();
         assert_eq!(none["messages"].as_array().unwrap().len(), 1, "no empty system message");
+        assert!(none.get("max_tokens").is_none());
+    }
+
+    #[test]
+    fn helper_recipe_adds_thinking_budget_and_effort_to_request() {
+        // Off: exact task cap, no reasoning_effort or thinking_budget_tokens.
+        let off = Ask { text: "fox".into(), ..Default::default() }
+            .with_helper(3_000, &HelperRecipe { thinking: Some(false), ..Default::default() });
+        let v = request_body(&off).unwrap();
+        assert_eq!(v["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(v["max_tokens"], 3_000);
+        assert!(v.get("reasoning_effort").is_none());
+        assert!(v.get("thinking_budget_tokens").is_none());
+
+        // On with effort and bounded budget: adds budget on top of task answer tokens.
+        let bounded = Ask { text: "fox".into(), ..Default::default() }.with_helper(
+            600,
+            &HelperRecipe {
+                thinking: Some(true),
+                effort: Some(ThinkingEffort::Low),
+                thinking_budget: Some(ThinkingBudget::Tokens(2_048)),
+                context: None,
+            },
+        );
+        let v = request_body(&bounded).unwrap();
+        assert_eq!(v["chat_template_kwargs"]["enable_thinking"], true);
+        assert_eq!(v["reasoning_effort"], "low");
+        assert_eq!(v["thinking_budget_tokens"], 2_048);
+        assert_eq!(v["max_tokens"], 2_648);
+
+        // On with Auto effort and Unlimited budget: omits reasoning_effort, thinking_budget_tokens, and max_tokens.
+        let unlimited = Ask { text: "fox".into(), ..Default::default() }.with_helper(
+            3_000,
+            &HelperRecipe {
+                thinking: Some(true),
+                effort: Some(ThinkingEffort::Auto),
+                thinking_budget: Some(ThinkingBudget::Unlimited),
+                context: None,
+            },
+        );
+        let v = request_body(&unlimited).unwrap();
+        assert_eq!(v["chat_template_kwargs"]["enable_thinking"], true);
+        assert!(v.get("reasoning_effort").is_none());
+        assert!(v.get("thinking_budget_tokens").is_none());
+        assert!(v.get("max_tokens").is_none());
     }
 
     #[test]
@@ -426,6 +558,8 @@ mod tests {
         assert_eq!(parse_chunk(l), Some(("hmm".into(), "".into())));
         let l = r#"data: {"choices":[{"delta":{"content":"{\"a\""}}]}"#;
         assert_eq!(parse_chunk(l), Some(("".into(), "{\"a\"".into())));
+        let l = r#"data: {"choices":[{"delta":{},"finish_reason":"length"}]}"#;
+        assert_eq!(parse_sse_chunk(l), Some(("".into(), "".into(), Some("length".into()))));
         assert_eq!(parse_chunk("data: [DONE]"), None);
         assert_eq!(parse_chunk(""), None);
     }

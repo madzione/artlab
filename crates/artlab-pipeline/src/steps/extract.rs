@@ -247,15 +247,16 @@ async fn ask_helper(
     let model = r.helper(None).context("Find everything needs the prompt helper (Setup). Or say what to look for.")?;
     ensure!(model.mmproj.is_some(), "Looking at a picture needs the prompt helper's vision file (mmproj). Open Setup to install it.");
     on(Progress::new("Looking at the picture", None));
+    let helper = r.recipe(SetModel::Helper).helper;
     let ask = Ask {
         system: system.into(),
         text,
         pictures: vec![super::words::small_copy(picture, dir, 0)?],
-        max_tokens: 250,
         temperature: 0.2,
         seed: Some(1),
         ..Default::default()
-    };
+    }
+    .with_helper(250, &helper);
     let session = Session::start(&r.llama_server, &model, log, on, cancel).await?;
     let answer = session.ask(&ask, on, cancel).await;
     session.stop().await;

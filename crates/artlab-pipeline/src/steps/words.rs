@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 use artlab_core::Library;
 use artlab_core::records::{RecordKind, SongPlan};
+use artlab_core::settings::SetModel;
 use artlab_core::wording::WordingTask;
 use artlab_engines::catalog::{HelperModel, Resolved, helper};
 use artlab_engines::llama::{self, Ask, Session};
@@ -1094,7 +1095,7 @@ pub(super) async fn listen(session: &Session, sound: &Path, on: On<'_>, cancel: 
             system: HEAR.into(),
             text: "Write down what is said.".into(),
             sounds: vec![sound.to_path_buf()],
-            max_tokens: 200,
+            max_tokens: Some(200),
             temperature: 0.3,
             top_k: TOP_K,
             seed: Some(seed),
@@ -1144,7 +1145,8 @@ async fn describe_video(
         }
         let system = job.instruction.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| DESCRIBE_VIDEO.into());
         let text = describe_video_ask(seconds as f32, job.silent, &said);
-        let ask = Ask { system, text, pictures, sounds, max_tokens: 1_200, temperature: 0.4, top_k: TOP_K, ..Default::default() };
+        let helper = r.recipe(SetModel::Helper).helper;
+        let ask = Ask { system, text, pictures, sounds, temperature: 0.4, top_k: TOP_K, ..Default::default() }.with_helper(1_200, &helper);
         anyhow::Ok((session.ask(&ask, on, cancel).await?, said.len()))
     }
     .await;
@@ -1202,7 +1204,8 @@ pub(super) async fn describe_song(
     let secs = listened(length);
     let wav = work.join("song.wav");
     ffmpeg::run(&ffmpeg::heard_song(song, secs, &wav), &log, cancel).await?;
-    let ask = Ask { text: DESCRIBE_SONG.into(), sounds: vec![wav], max_tokens: 400, temperature: 0.0, top_k: 1, ..Default::default() };
+    let ask =
+        Ask { text: DESCRIBE_SONG.into(), sounds: vec![wav], max_tokens: Some(400), temperature: 0.0, top_k: 1, ..Default::default() };
     let answer = llama::chat(&r.llama_music, model, &ask, &log, on, cancel).await?;
     let text = plain(&answer.text);
     ensure!(!text.is_empty(), "The captioner gave an empty answer; see {}", log.display());
@@ -1302,10 +1305,11 @@ pub async fn run(r: &Resolved, lib: &Library, job: &WordsJob, on: On<'_>, cancel
         WordsTask::ExtendLyrics => (fit_ask(&job.text, &brief, false), 2_500, 0.7),
         WordsTask::Change(kind) => (change_ask(kind, &job.change, &job.text), 4_000, 0.4),
     };
-    // Gemma 4 Heretic answers best without thinking (its card); Qwen's instructions work through their steps in the
-    // answer's own planning, and the time is better spent on a second try (docs/prompt-helper.md).
+    // Default leaves thinking off for Gemma 4 Heretic (docs/prompt-helper.md); each helper set can enable thinking,
+    // choose a reasoning effort, and set a thinking budget (added on top of each task's answer tokens).
+    let helper = r.recipe(SetModel::Helper).helper;
     let seed = Some((fresh_entropy() as u32).max(1));
-    let ask = Ask { system, text, pictures, thinking: false, max_tokens, temperature, top_k: TOP_K, seed, ..Default::default() };
+    let ask = Ask { system, text, pictures, temperature, top_k: TOP_K, seed, ..Default::default() }.with_helper(max_tokens, &helper);
     let log = lib.logs().join("llama.log");
     let answer = llama::chat(&r.llama_server, &model, &ask, &log, on, cancel).await?;
     let words = match job.task {
@@ -1313,6 +1317,11 @@ pub async fn run(r: &Resolved, lib: &Library, job: &WordsJob, on: On<'_>, cancel
             Ok(rw) => Words { text: rw.prompt, ratio: rw.ratio, follow: rw.follow, seconds: answer.seconds, ..Default::default() },
             // An instruction of the person's may ask for the prompt alone.
             Err(_) if job.instruction.is_some() => Words { text: plain(&answer.text), seconds: answer.seconds, ..Default::default() },
+            Err(e) if answer.truncated => {
+                return Err(e).context(
+                    "The helper ran out of tokens before finishing the JSON (adjust Thinking, Effort, Thinking budget or Context in Setup › Prompt helper).",
+                );
+            }
             Err(e) => return Err(e),
         },
         WordsTask::TrackList => {

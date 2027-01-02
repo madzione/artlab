@@ -10,7 +10,7 @@ use artlab_core::Settings;
 use artlab_core::moves::{self, MoveEngine};
 use artlab_core::plan::{Step, Want};
 use artlab_core::provenance::Record;
-use artlab_core::settings::{FastWay, ModelEngine, RefineEngine, SetModel};
+use artlab_core::settings::{FastWay, ModelEngine, RefineEngine, SetModel, ThinkingBudget, ThinkingEffort};
 use artlab_core::timings::{Run, Work};
 use artlab_core::{Asset, Library};
 use artlab_engines::catalog::{BEN3, REALESRGAN, Resolved, SAM3, SD_VULKAN, WTIVO_ENGINE};
@@ -242,10 +242,45 @@ fn cutout(s: &Settings, r: &Resolved, whole: bool) -> Work {
 /// Extract: looking for things.
 pub fn find(s: &Settings, r: &Resolved, job: &FindJob) -> Work {
     let everything = job.look == Look::Everything;
-    let w = Work::new("find things", SAM3.id, if everything { 11.0 } else { 3.0 })
-        .with("engine", engine(s, &r.sam3))
-        .with("everything", on_off(everything));
-    if everything { w.with("helper", r.helper(None).map(|h| name(&h.model)).unwrap_or_default()) } else { w }
+    let helper = r.recipe(SetModel::Helper).helper;
+    let thinking = everything && helper.thinking.unwrap_or(false);
+    let mut guess = if everything { 11.0 } else { 3.0 };
+    if thinking {
+        guess += helper_thinking_extra(&helper);
+    }
+    let w = Work::new("find things", SAM3.id, guess).with("engine", engine(s, &r.sam3)).with("everything", on_off(everything));
+    if !everything {
+        return w;
+    }
+    let w = w.with("helper", r.helper(None).map(|h| name(&h.model)).unwrap_or_default());
+    if thinking { with_helper_thinking(w, &helper) } else { w }
+}
+
+/// Extra seconds for a prompt helper run with thinking enabled, before historical timings exist.
+fn helper_thinking_extra(h: &artlab_core::settings::HelperRecipe) -> f64 {
+    match h.thinking_budget {
+        Some(ThinkingBudget::Unlimited) => 45.0,
+        Some(ThinkingBudget::Tokens(0)) => 0.0,
+        Some(ThinkingBudget::Tokens(n)) => (n as f64 / 120.0).clamp(6.0, 60.0),
+        None => 20.0,
+    }
+}
+
+fn with_helper_thinking(mut w: Work, h: &artlab_core::settings::HelperRecipe) -> Work {
+    w = w.with("thinking", "on");
+    if let Some(effort) = h.effort.filter(|&e| e != ThinkingEffort::Auto) {
+        w = w.with("effort", effort.label().to_lowercase());
+    }
+    if let Some(b) = h.thinking_budget {
+        w = w.with(
+            "budget",
+            match b {
+                ThinkingBudget::Unlimited => "unlimited".to_string(),
+                ThinkingBudget::Tokens(n) => n.to_string(),
+            },
+        );
+    }
+    w
 }
 
 /// Extract: the pictures, and what Qwen-Image draws for them.
@@ -402,7 +437,7 @@ pub fn voice_convert(s: &Settings, r: &Resolved, job: &VoiceConvertJob) -> Work 
 }
 
 pub fn words(s: &Settings, r: &Resolved, job: &WordsJob) -> Work {
-    let guess = match job.task {
+    let mut guess = match job.task {
         WordsTask::MusicWords | WordsTask::DescribeSong | WordsTask::Blend | WordsTask::Cover | WordsTask::TrackList => 10.0,
         WordsTask::Improve | WordsTask::Describe | WordsTask::DescribeStyle | WordsTask::DescribeVideo | WordsTask::Change(_) => 15.0,
         WordsTask::ChangeSeen(_) => 15.0,
@@ -410,9 +445,17 @@ pub fn words(s: &Settings, r: &Resolved, job: &WordsJob) -> Work {
         WordsTask::ImproveEdit | WordsTask::VideoEditWords => 25.0,
     };
     let song = job.task == WordsTask::DescribeSong;
+    let helper = r.recipe(SetModel::Helper).helper;
+    let thinking = !song && helper.thinking.unwrap_or(false);
+    if thinking {
+        guess += helper_thinking_extra(&helper);
+    }
     let (model, server) = if song { (r.captioner(), &r.llama_music) } else { (r.helper(None), &r.llama_server) };
     let model = model.map(|h| name(&h.model)).unwrap_or_default();
-    let w = Work::new("prompt helper", model, guess).with("engine", engine(s, server)).with("task", format!("{:?}", job.task));
+    let mut w = Work::new("prompt helper", model, guess).with("engine", engine(s, server)).with("task", format!("{:?}", job.task));
+    if thinking {
+        w = with_helper_thinking(w, &helper);
+    }
     // The forms ask before the pictures are read: how many there were only tells runs of a task apart.
     if job.pictures.is_empty() { w } else { w.size(format!("{} pictures", job.pictures.len())) }
 }
@@ -887,6 +930,21 @@ mod tests {
         let pixal = RunOptions { model_engine: Some(ModelEngine::Pixal3d), res: Some(1024), ..Default::default() };
         assert_eq!(build(pixal.clone()).guess, 240.0);
         assert!(build(RunOptions { shape_steps: Some(40), texture_steps: Some(40), ..pixal }).guess > 500.0);
+
+        // Prompt helper: enabling thinking separates timing history and increases the first-run guess.
+        let wrd = WordsJob { task: WordsTask::Improve, ..Default::default() };
+        let w_off = words(&s, &r, &wrd);
+        let mut s_think = s.clone();
+        s_think.model_sets.helper.sets[0].recipe.helper.thinking = Some(true);
+        s_think.model_sets.helper.sets[0].recipe.helper.effort = Some(ThinkingEffort::Low);
+        s_think.model_sets.helper.sets[0].recipe.helper.thinking_budget = Some(ThinkingBudget::Tokens(4_096));
+        let r_think = Resolved::new(&s_think);
+        let w_on = words(&s_think, &r_think, &wrd);
+        assert_ne!(w_off, w_on);
+        assert!(w_on.guess > w_off.guess);
+        // DescribeSong uses the captioner, not the prompt helper's thinking setting.
+        let song = WordsJob { task: WordsTask::DescribeSong, ..Default::default() };
+        assert_eq!(words(&s, &r, &song), words(&s_think, &r_think, &song));
     }
 
     #[test]

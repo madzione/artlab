@@ -114,7 +114,9 @@ pub(crate) fn chip(ui: &mut egui::Ui, studio: &mut Studio, m: SetModel) {
         for set in &sets.sets {
             let on = set.name == in_use;
             let rec = sets.recipe(m, set);
-            let line = if m.has_fast() {
+            let line = if m == SetModel::Helper {
+                rec.helper.summary()
+            } else if m.has_fast() {
                 rec.fast_summary(m)
             } else if m.has_recipe() {
                 format!("{} steps", rec.standard.run_steps().unwrap_or(0))

@@ -931,7 +931,19 @@ pub enum SetsCmd {
         /// The set's own LoRA folder (`none`: the model's).
         #[arg(long)]
         lora_dir: Option<PathBuf>,
-        /// Forget the set's own recipe (it draws as Default again).
+        /// Prompt helper: enable or disable thinking (`on` or `off`).
+        #[arg(long)]
+        thinking: Option<String>,
+        /// Prompt helper: reasoning effort (`auto`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`).
+        #[arg(long)]
+        effort: Option<String>,
+        /// Prompt helper: thinking token budget (`unlimited`, or a number such as `2048`).
+        #[arg(long)]
+        thinking_budget: Option<String>,
+        /// Prompt helper: context window in tokens (`-c`, default 16384).
+        #[arg(long)]
+        context: Option<u32>,
+        /// Forget the set's own recipe (it runs as Default again).
         #[arg(long)]
         reset: bool,
     },
@@ -3436,7 +3448,9 @@ fn sets(runner: &Runner, cmd: SetsCmd) -> Result<()> {
                     let recipe = sets.recipe(model, set);
                     let mark = if set.name == sets.in_use { "●" } else { "○" };
                     let mut line = format!("  {mark} {}", set.name);
-                    if model.has_recipe() {
+                    if model == SetModel::Helper {
+                        line += &format!("  · {}", recipe.helper.summary());
+                    } else if model.has_recipe() {
                         let st = &recipe.standard;
                         line += &format!(
                             "  · Standard {} steps{}{}",
@@ -3520,11 +3534,30 @@ fn sets(runner: &Runner, cmd: SetsCmd) -> Result<()> {
             fast_shift,
             fast_sigmas,
             lora_dir,
+            thinking,
+            effort,
+            thinking_budget,
+            context,
             reset,
         } => {
+            use artlab_core::settings::{ThinkingBudget, ThinkingEffort};
             let m = set_model(&model)?;
             let has_fast_flag =
                 fast.is_some() || fast_steps.is_some() || fast_guidance.is_some() || fast_shift.is_some() || fast_sigmas.is_some();
+            let has_draw_flag = steps.is_some()
+                || edit_steps.is_some()
+                || guidance.is_some()
+                || shift.is_some()
+                || sigmas.is_some()
+                || has_fast_flag
+                || lora_dir.is_some();
+            let has_helper_flag = thinking.is_some() || effort.is_some() || thinking_budget.is_some() || context.is_some();
+            if has_helper_flag {
+                ensure!(m == SetModel::Helper, "--thinking, --effort, --thinking-budget and --context are only for the prompt helper");
+            }
+            if has_draw_flag {
+                ensure!(m != SetModel::Helper, "Prompt helper sets take --thinking, --effort, --thinking-budget and --context");
+            }
             if has_fast_flag {
                 ensure!(m.has_fast(), "{} has no Fast", m.label());
             }
@@ -3539,6 +3572,30 @@ fn sets(runner: &Runner, cmd: SetsCmd) -> Result<()> {
                 if let Some(x) = v {
                     ensure!(x.is_finite() && x >= 0.0, "{flag} must be a non-negative finite number");
                 }
+            }
+            let thinking_val = thinking
+                .as_deref()
+                .map(|v| match v.trim().to_ascii_lowercase().as_str() {
+                    "on" | "true" | "yes" | "1" => Ok(true),
+                    "off" | "false" | "no" | "0" => Ok(false),
+                    _ => bail!("--thinking: use `on` or `off`"),
+                })
+                .transpose()?;
+            let effort_val = effort
+                .as_deref()
+                .map(|v| {
+                    ThinkingEffort::parse(v).with_context(|| format!("--effort {v}: use auto, minimal, low, medium, high, xhigh or max"))
+                })
+                .transpose()?;
+            let budget_val = thinking_budget
+                .as_deref()
+                .map(|v| {
+                    ThinkingBudget::parse(v)
+                        .with_context(|| format!("--thinking-budget {v}: use `unlimited` or a non-negative token count"))
+                })
+                .transpose()?;
+            if let Some(c) = context {
+                ensure!(c >= 2_048, "--context must be at least 2048");
             }
             let i = find(&s, m, &set)?;
             let set = &mut s.model_sets.get_mut(m).sets[i];
@@ -3577,15 +3634,23 @@ fn sets(runner: &Runner, cmd: SetsCmd) -> Result<()> {
             if let Some(d) = lora_dir {
                 set.lora_dir = (d.as_os_str() != "none").then(|| std::path::absolute(d)).transpose()?;
             }
+            rec.helper.thinking = thinking_val.or(rec.helper.thinking);
+            rec.helper.effort = effort_val.or(rec.helper.effort);
+            rec.helper.thinking_budget = budget_val.or(rec.helper.thinking_budget);
+            rec.helper.context = context.or(rec.helper.context);
             let name = set.name.clone();
             let sets = s.model_sets.get(m);
             let full = sets.recipe(m, sets.get(&name).unwrap());
-            println!(
-                "{} › {name}: Standard {} steps{}",
-                m.label(),
-                full.standard.run_steps().unwrap_or(0),
-                if m.has_fast() { format!(" · {}", full.fast_summary(m)) } else { String::new() }
-            );
+            if m == SetModel::Helper {
+                println!("{} › {name}: {}", m.label(), full.helper.summary());
+            } else {
+                println!(
+                    "{} › {name}: Standard {} steps{}",
+                    m.label(),
+                    full.standard.run_steps().unwrap_or(0),
+                    if m.has_fast() { format!(" · {}", full.fast_summary(m)) } else { String::new() }
+                );
+            }
         }
         SetsCmd::Use { model, set } => {
             let m = set_model(&model)?;
@@ -3637,6 +3702,26 @@ mod tests {
         assert!(Args::try_parse_from(["artlab", "split", "a1", "2", "--all"]).is_err());
         assert!(Args::try_parse_from(["artlab", "split", "a1", "--all", "--name", "x"]).is_err());
         assert!(Args::try_parse_from(["artlab", "split", "a1", "2", "--into", "b", "--name", "x"]).is_err());
+
+        // Helper set recipe flags.
+        assert!(
+            Args::try_parse_from([
+                "artlab",
+                "sets",
+                "recipe",
+                "helper",
+                "Glimmer",
+                "--thinking",
+                "on",
+                "--effort",
+                "low",
+                "--thinking-budget",
+                "4096",
+                "--context",
+                "32768",
+            ])
+            .is_ok()
+        );
     }
 
     #[test]

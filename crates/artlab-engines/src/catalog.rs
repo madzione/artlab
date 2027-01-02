@@ -2044,6 +2044,8 @@ pub struct HelperModel {
     pub mmproj: Option<PathBuf>,
     /// Qwen's rewriter instruction; None: artlab's own.
     pub system: Option<PathBuf>,
+    /// Context window (`llama-server -c`); 0 falls back to [`crate::llama::CONTEXT`].
+    pub context: u32,
 }
 
 impl Resolved {
@@ -2317,10 +2319,12 @@ impl Resolved {
     /// (artlab's own words when they aren't installed).
     pub fn helper(&self, instruction: Option<&str>) -> Option<HelperModel> {
         let p = self.role_paths(SetModel::Helper).ok()?;
+        let context = self.recipe(SetModel::Helper).helper.context.unwrap_or(crate::llama::CONTEXT).max(2_048);
         Some(HelperModel {
             model: p[0].clone(),
             mmproj: Some(p[1].clone()),
             system: instruction.map(|n| HELPER.file(&self.models_dir, n)).filter(|p| p.is_file()),
+            context,
         })
     }
 
@@ -2331,6 +2335,7 @@ impl Resolved {
             model: MUSIC_CAPTIONER.file(&self.models_dir, model.name),
             mmproj: Some(MUSIC_CAPTIONER.file(&self.models_dir, mmproj.name)),
             system: None,
+            context: crate::llama::CONTEXT,
         })
     }
 
@@ -2381,7 +2386,12 @@ impl Resolved {
         }
         let q = self.qwen_image().ok()?;
         let gguf = |p: &Path| p.extension().is_some_and(|e| e == "gguf");
-        (gguf(&q.llm) && gguf(&q.vision)).then_some(HelperModel { model: q.llm, mmproj: Some(q.vision), system: None })
+        (gguf(&q.llm) && gguf(&q.vision)).then_some(HelperModel {
+            model: q.llm,
+            mmproj: Some(q.vision),
+            system: None,
+            context: crate::llama::CONTEXT,
+        })
     }
 }
 
@@ -3212,5 +3222,6 @@ mod tests {
         }
         assert!(artlab_core::model_sets::hyperflow_sigmas(5).is_none());
         assert_eq!(SetModel::AceMusic.base_recipe().standard.steps, Some(crate::audiocpp::STEPS));
+        assert_eq!(SetModel::Helper.base_recipe().helper.context, Some(crate::llama::CONTEXT));
     }
 }

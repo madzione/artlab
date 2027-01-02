@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-pub use crate::model_sets::{AllSets, Draw, Fast, FastWay, ModelSet, ModelSets, Recipe, Role, SetModel, Source};
+pub use crate::model_sets::{
+    AllSets, Draw, Fast, FastWay, HelperRecipe, ModelSet, ModelSets, Recipe, Role, SetModel, Source, ThinkingBudget, ThinkingEffort,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]

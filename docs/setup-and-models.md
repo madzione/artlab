@@ -26,7 +26,7 @@ transformer.
   (found in your model folders; Qwen-Image 2.1 and ACE Music), or a file you choose. A role left out is taken from **Default**.
 - **Default** is artlab's download. A finetune of your own goes into a set of its own.
 - Settings from before Qwen-Image 2.1 and ACE Music were downloads keep the files they found: these become the sets *My Qwen-Image files* and *My ACE Music file*, in use.
-- A set has its own **recipe** for Standard and Fast: steps, guidance, shift, sampler, sigmas, and what Fast is: a turbo file, a LoRA, or built in.
+- A set has its own **recipe**: for image, video and music models, Standard and Fast steps, guidance, shift, sampler, sigmas, and what Fast is (a turbo file, a LoRA, or built in); for the prompt helper, **Thinking** (Off / On), **Effort**, **Thinking budget**, and **Context**.
 - The **chip** at the top of each tool panel switches the set for the whole studio. `--set NAME` does it for one command.
 - Each version records its set, and *New version* uses it again.
 
