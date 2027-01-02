@@ -281,6 +281,42 @@ pub(crate) fn work_on_this(
     }
 }
 
+/// The shared Seed tile: "random" or a DragValue, with a shuffle toggle (Generate, Edit, Inpaint, Compose).
+pub(super) fn seed_tile(ui: &mut egui::Ui, tw: f32, fixed_seed: &mut bool, seed: &mut u64) {
+    theme::tile(ui, tw, "Seed", |ui| {
+        ui.horizontal(|ui| {
+            if *fixed_seed {
+                ui.add(egui::DragValue::new(seed).range(0..=u32::MAX as u64));
+            } else {
+                ui.label(RichText::new("random").font(theme::medium(13.0)));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let hint = if *fixed_seed { "Pick seeds at random" } else { "Start from a seed you choose" };
+                let colour = if *fixed_seed { *TEXT3 } else { *ACCENT };
+                if ui.add(egui::Button::new(RichText::new(icon::SHUFFLE).color(colour)).frame(false)).on_hover_text(hint).clicked() {
+                    *fixed_seed = !*fixed_seed;
+                }
+            });
+        });
+    });
+}
+
+/// The seeds for a tool press (`one_more`: "One more" always draws a single fresh seed).
+pub(super) fn run_seeds(tries: u32, fixed_seed: bool, seed: u64, one_more: bool, random: u64) -> Vec<u64> {
+    let base = if !one_more && fixed_seed { seed } else { random % 1_000_000 };
+    let n = if one_more { 1 } else { tries.max(1) };
+    (0..n as u64).map(|k| base + k).collect()
+}
+
+/// Footer seed summary ("seed 42", "seeds 42 – 43", or "random seeds").
+pub(super) fn seed_note(tries: u32, fixed_seed: bool, seed: u64) -> String {
+    if fixed_seed {
+        if tries <= 1 { format!("seed {seed}") } else { format!("seeds {seed} – {}", seed + tries as u64 - 1) }
+    } else {
+        "random seeds".into()
+    }
+}
+
 /// "+ Leave out": words the picture should stay away from (the negative prompt). They only count when
 /// there is a negative pass, i.e. at guidance above 1 and not with Fast (Turbo).
 pub(crate) fn leave_out(ui: &mut egui::Ui, negative: &mut Option<String>, live: bool) {

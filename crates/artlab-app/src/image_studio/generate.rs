@@ -13,7 +13,7 @@ use artlab_core::provenance::Record;
 
 use crate::fresh::What;
 use crate::state::Studio;
-use crate::theme::{self, ACCENT, TEXT3, WARN, icon};
+use crate::theme::{self, WARN, icon};
 use crate::ui::random_seed;
 
 /// Qwen-Image's own picture shapes (its model card's sizes; scaled to the chosen size).
@@ -327,22 +327,7 @@ fn form(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Context) {
     let tw = theme::tile_width(ui, 2);
     ui.horizontal(|ui| {
         theme::tile(ui, tw, "Pictures", |ui| theme::stepper(ui, &mut f.batch, 1..=8));
-        theme::tile(ui, tw, "Seed", |ui| {
-            ui.horizontal(|ui| {
-                if f.fixed_seed {
-                    ui.add(egui::DragValue::new(&mut f.seed).range(0..=u32::MAX as u64));
-                } else {
-                    ui.label(RichText::new("random").font(theme::medium(13.0)));
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let hint = if f.fixed_seed { "Pick seeds at random" } else { "Start from a seed you choose" };
-                    let colour = if f.fixed_seed { *TEXT3 } else { *ACCENT };
-                    if ui.add(egui::Button::new(RichText::new(icon::SHUFFLE).color(colour)).frame(false)).on_hover_text(hint).clicked() {
-                        f.fixed_seed = !f.fixed_seed;
-                    }
-                });
-            });
-        });
+        super::seed_tile(ui, tw, &mut f.fixed_seed, &mut f.seed);
     });
 
     if theme::fold(ui, "pic-gen-adv", "Advanced", false) {

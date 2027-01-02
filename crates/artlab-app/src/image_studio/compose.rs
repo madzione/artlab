@@ -15,7 +15,7 @@ use egui::{Align2, RichText, Sense, Stroke, vec2};
 use super::generate::{DRAFT_PIXELS, FULL_PIXELS, SHAPES, sized};
 use crate::fresh::What;
 use crate::state::Studio;
-use crate::theme::{self, ACCENT, CARD, LINE, TEXT2, TEXT3, WARN, icon};
+use crate::theme::{self, CARD, LINE, TEXT2, TEXT3, WARN, icon};
 use crate::ui::{random_seed, thumb, truncate};
 
 pub const MAX: usize = artlab_engines::sd_server::MAX_REFERENCES;
@@ -235,9 +235,7 @@ impl ComposeForm {
 
     /// The seeds for a Compose press (`more`: "One more" always draws a fresh seed).
     fn run_seeds(&self, more: bool, random: u64) -> Vec<u64> {
-        let base = if !more && self.fixed_seed { self.seed } else { random % 1_000_000 };
-        let tries = if more { 1 } else { self.tries.max(1) };
-        (0..tries as u64).map(|k| base + k).collect()
+        super::run_seeds(self.tries, self.fixed_seed, self.seed, more, random)
     }
 }
 
@@ -460,22 +458,7 @@ fn form(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Context) {
     let tw = theme::tile_width(ui, 2);
     ui.horizontal(|ui| {
         theme::tile(ui, tw, "Tries", |ui| theme::stepper(ui, &mut f.tries, 1..=4));
-        theme::tile(ui, tw, "Seed", |ui| {
-            ui.horizontal(|ui| {
-                if f.fixed_seed {
-                    ui.add(egui::DragValue::new(&mut f.seed).range(0..=u32::MAX as u64));
-                } else {
-                    ui.label(RichText::new("random").font(theme::medium(13.0)));
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let hint = if f.fixed_seed { "Pick seeds at random" } else { "Start from a seed you choose" };
-                    let colour = if f.fixed_seed { *TEXT3 } else { *ACCENT };
-                    if ui.add(egui::Button::new(RichText::new(icon::SHUFFLE).color(colour)).frame(false)).on_hover_text(hint).clicked() {
-                        f.fixed_seed = !f.fixed_seed;
-                    }
-                });
-            });
-        });
+        super::seed_tile(ui, tw, &mut f.fixed_seed, &mut f.seed);
     });
     let n = f.pictures.len().max(1) as u64;
     let per = (image_studio::COMPOSE_REF_PIXELS / n).min(1024 * 1024);
@@ -648,11 +631,7 @@ fn to_new(studio: &mut Studio) {
 
 fn footer(ui: &mut egui::Ui, studio: &mut Studio) {
     let f = &studio.pics.compose;
-    let seeds = if f.fixed_seed {
-        if f.tries <= 1 { format!("seed {}", f.seed) } else { format!("seeds {} – {}", f.seed, f.seed + f.tries as u64 - 1) }
-    } else {
-        "random seeds".into()
-    };
+    let seeds = super::seed_note(f.tries, f.fixed_seed, f.seed);
     let note = match target(studio) {
         Some((_, name)) => format!("{seeds} · versions of “{}”", truncate(&name, 20)),
         None => format!("{seeds} · each press makes a new picture"),

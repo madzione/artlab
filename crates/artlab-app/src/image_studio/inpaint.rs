@@ -92,6 +92,8 @@ pub struct InpaintForm {
     /// Outside the mask: kept exactly (true) or blended in.
     pub keep: bool,
     pub tries: u32,
+    pub fixed_seed: bool,
+    pub seed: u64,
     /// LoRA file (relative to the LoRA folder) → strength, for the ones switched on.
     pub loras: Vec<(String, f32)>,
     pub view: View,
@@ -123,6 +125,8 @@ impl Default for InpaintForm {
             strength: 0.9,
             keep: true,
             tries: 2,
+            fixed_seed: false,
+            seed: 42,
             loras: Vec::new(),
             view: View::Mask,
             undo: Vec::new(),
@@ -160,7 +164,8 @@ impl InpaintForm {
             let d = Self::default();
             let (w, h) = self.size();
             self.radius = if self.source.is_some() { brush_radius(w, h) } else { d.radius };
-            (self.tool, self.soft_edge, self.strength, self.keep, self.tries) = (d.tool, d.soft_edge, d.strength, d.keep, d.tries);
+            (self.tool, self.soft_edge, self.strength, self.keep, self.tries, self.fixed_seed, self.seed) =
+                (d.tool, d.soft_edge, d.strength, d.keep, d.tries, d.fixed_seed, d.seed);
             self.loras.clear();
         }
     }
@@ -593,11 +598,10 @@ fn form(ui: &mut egui::Ui, studio: &mut Studio, ctx: &egui::Context) {
     let tw = theme::tile_width(ui, 2);
     ui.horizontal(|ui| {
         theme::tile(ui, tw, "Tries", |ui| theme::stepper(ui, &mut f.tries, 1..=4));
-        theme::tile(ui, tw, "Drawn at", |ui| {
-            let (dw, dh) = artlab_geo::studio::working_size(w, h, image_studio::WORK_PIXELS);
-            ui.label(RichText::new(format!("{dw} × {dh}")).size(12.5))
-        });
+        super::seed_tile(ui, tw, &mut f.fixed_seed, &mut f.seed);
     });
+    let (dw, dh) = artlab_geo::studio::working_size(w, h, image_studio::WORK_PIXELS);
+    ui.label(theme::weak(format!("Drawn at {dw} × {dh}")));
     if theme::fold(ui, "pic-inpaint-adv", "Advanced", false) {
         super::generate::loras(ui, studio, |s| &mut s.pics.inpaint.loras);
     }
@@ -618,7 +622,8 @@ fn save_mask(studio: &mut Studio) {
 
 fn footer(ui: &mut egui::Ui, studio: &mut Studio) {
     let f = &studio.pics.inpaint;
-    crate::ws::footer_note(ui, "Keeps the original · each try becomes a new version");
+    let seeds = super::seed_note(f.tries, f.fixed_seed, f.seed);
+    crate::ws::footer_note(ui, &format!("{seeds} · keeps the original · each try becomes a new version"));
     let est = studio.runner.estimate_image(&job(studio, None, 0)).times(f.tries);
     let ready = f.source.is_some() && f.painted() && !f.sentence.trim().is_empty() && crate::ui::qwen_ready(studio);
     let label = format!("Inpaint · {} tr{}", f.tries, if f.tries == 1 { "y" } else { "ies" });
@@ -664,10 +669,13 @@ pub(super) fn run(studio: &mut Studio, one: bool) {
     if let Err(e) = std::fs::create_dir_all(&work).map_err(anyhow::Error::from).and_then(|_| Ok(m.mask.save(&path)?)) {
         return studio.toast(format!("Couldn't save the mask: {e:#}"), true);
     }
-    let base = random_seed() % 1_000_000;
-    let tries = if one { 1 } else { f.tries };
-    let jobs = (0..tries as u64).map(|k| job(studio, Some(path.clone()), base + k)).collect();
+    let seeds = super::run_seeds(f.tries, f.fixed_seed, f.seed, one, random_seed());
+    let tries = seeds.len() as u64;
+    let jobs = seeds.into_iter().map(|s| job(studio, Some(path.clone()), s)).collect();
     if let Some(id) = super::queue(studio, src.into.clone(), jobs) {
+        if !one && studio.pics.inpaint.fixed_seed {
+            studio.pics.inpaint.seed += tries;
+        }
         if let Some(s) = studio.pics.inpaint.source.as_mut() {
             s.into = Some(id);
         }
@@ -904,14 +912,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut s = crate::state::tests::studio_in(dir.path());
         s.pics.inpaint.sentence = "a red belt".into();
+        s.pics.inpaint.fixed_seed = true;
+        s.pics.inpaint.seed = 888;
         s.pics.inpaint.loras = vec![("leather.safetensors".into(), 0.9)];
-        let j = job(&s, None, 1);
+        let j = job(&s, None, 888);
+        assert_eq!(j.seed, Some(888));
         assert_eq!(j.loras.iter().map(|l| (l.path.as_str(), l.multiplier)).collect::<Vec<_>>(), [("leather.safetensors", 0.9)]);
+        assert_eq!(super::super::run_seeds(2, s.pics.inpaint.fixed_seed, s.pics.inpaint.seed, false, 999), vec![888, 889]);
+        assert_eq!(super::super::run_seeds(2, s.pics.inpaint.fixed_seed, s.pics.inpaint.seed, true, 1_000_123), vec![123]);
         let mut inputs = s.pics.inpaint.clone();
         inputs.start_over(What::Inputs);
-        assert_eq!(inputs.loras.len(), 1);
+        assert_eq!((inputs.loras.len(), inputs.fixed_seed, inputs.seed), (1, true, 888));
         let mut settings = s.pics.inpaint.clone();
         settings.start_over(What::Settings);
-        assert!(settings.loras.is_empty());
+        assert!(settings.loras.is_empty() && !settings.fixed_seed && settings.seed == 42);
     }
 }
